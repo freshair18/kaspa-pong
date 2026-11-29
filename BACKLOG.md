@@ -20,6 +20,20 @@ A structured conflict ID would avoid both the text parser and the search for a s
 
 Reduce input lag, freezes, rewinds, and stretches where the paddle feels unresponsive. Use feedback from mainnet players to tune the DAA render delay, choose the default ball speed and ball count, and find out which stalls spoil play. Use logs to check whether a reported hitch came from delayed input, a gap in chain updates, or a playback correction. The buffer should smooth short gaps without making normal play feel late.
 
+### Check timeout warnings across successive contacts
+
+The client starts warning six seconds after the scheduled crossing. The timeout gives the receiver 110 DAA from the later of that crossing and the Court's response anchor. If a late resolve gives the next receiver a fresh window for a crossing that was already due, the warning can show immediately with about 11 seconds left.
+
+Consider timing the warning from the same point as expiry, or showing it when a chosen amount of time remains. Check consecutive contacts and reorgs. The covenant should still give the next receiver time to respond. [Contact status](pong/src/queue_launch.rs) · [Expiry calculation](pong/src/engine.rs)
+
+### Keep the original terminal from flashing through
+
+The original shell output can flash through during host and join setup. Several screens open their own terminal session, and closing one restores the original screen. Check whether these handoffs explain the flashes. If they do, consider keeping the alternate screen open across the menu, setup, and match. [Terminal screen handling](pong/src/terminal.rs)
+
+### Explain the blue paddle in the legend
+
+The in-game legend explains the white playing paddle and the red target. When a chain reorg corrects a paddle's position and it turns blue, show a short label such as `Blue: position corrected after reorg` while the highlight is visible. [Paddle legend](pong/src/network_ui.rs)
+
 ### Make wallet creation easier to find
 
 A new player currently needs to know about `keygen` before they can get to the menu. Put **Create a wallet** and **Open an existing wallet** at the start. Show the network and receiving address before funding, and make it easy to reopen the same wallet. Keep the explicit CLI path. Watch for accidental duplicate wallets, overwrites, and mainnet/testnet confusion.
@@ -35,6 +49,20 @@ Review option names and grouping for queue creation, consolidation, game and adv
 The main menu shows total fees, but it leaves out the network fees paid to create reusable queue sets. Include those fees when the sets are created, and count each setup fee only once even if the set is used in several matches.
 
 ## Ideas to investigate
+
+### Version the game code for configurable timeouts
+
+Let the host choose a bounded response timeout when creating a match. Give matches with more balls a longer default, since crossings can cluster and each contact needs its own accepted proof. A longer timeout gives players room to catch up, but also makes a player wait longer when the opponent has left. Show the chosen timeout alongside the wager before the guest approves.
+
+Carry the timeout in a new invite-code format and commit it in the covenant so both clients and the chain use the same value. Use the format change to consider wagers modestly above 254 KAS. The current code has eight wager bits and the covenant caps the amount at 254 KAS. [Invite code layout](pong/docs/INVITE-CODE.md) · [Covenant](pong/contracts/reusable.ag)
+
+When reviewing the new timeout rules, also revisit [checkpoint contention](#checkpoints-can-starve-contact-proofs). Could queue cleanup avoid spending Court while still letting the receiver catch up? Measure how often close contacts actually queue up before considering [a combined proof](#resolve-two-contacts-in-one-transaction) for this version.
+
+### Add ball speeds between whole DAA steps
+
+Ball movement currently uses a whole number of DAA per step. A one-DAA change adds up over an entire crossing, so nearby speed choices can feel far apart. Finer settings would make it easier to find a pace that suits different ball counts and skill levels. Tune the presets with player feedback.
+
+Consider a fixed-point interval, such as 6.5 DAA per step. Accumulate the fractional part across steps and use a shared rounding rule when a contact has to land on a whole DAA. The client and covenant must agree on the crossing and which paddle moves made the cutoff, including when two balls round to the same DAA. If this makes the next protocol version, leave room for it in the invite code. [Ball timing](pong/src/engine.rs)
 
 ### Let a contact proof replace an optional checkpoint
 
