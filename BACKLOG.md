@@ -20,6 +20,22 @@ A structured conflict ID would avoid both the text parser and the search for a s
 
 Reduce input lag, freezes, rewinds, and stretches where the paddle feels unresponsive. Use feedback from mainnet players to tune the DAA render delay, choose the default ball speed and ball count, and find out which stalls spoil play. Use logs to check whether a reported hitch came from delayed input, a gap in chain updates, or a playback correction. The buffer should smooth short gaps without making normal play feel late.
 
+### Make the move batching window configurable
+
+The default window is 250 ms. A single tap can wait that long before Pong starts building a transaction. Let players shorten the window and see how that changes input lag, fees, and the number of busy lanes. A shorter window can feel better on an isolated tap and worse during a burst if the following moves have to wait for a lane.
+
+Split keypress-to-broadcast time into batching, scheduler wait, and transaction preparation and authorization. When a ready batch waits, record what blocked it and which lane eventually took it.
+
+Add a switch in the game for [one press, one transaction](#one-press-one-transaction).
+
+### Find where the accepting block notification loses time
+
+Break down the gap from the accepting block's header timestamp to Pong handling `VirtualChainChanged`. On an instrumented node, time the block's first arrival, validation, completion of virtual processing, and notification send. Then time when the client receives the message and when Pong handles it. `BlockAdded` is a useful intermediate signal, but it comes after the node has already done some work. Use the header timestamp for an estimate and same-process timings to isolate individual stages.
+
+Compare a node we can instrument with public nodes on mainnet and Testnet-10. See whether the time is mostly in block propagation, node processing, notification delivery, or Pong's own handling. If the node is holding up the notification after the accepted data is ready, look for a way to send it sooner.
+
+Time the accepted-chain fetch and local replay separately. For each fetch, record the node, response size, block and transaction counts, and any extra RPC after a reorg.
+
 ### Check timeout warnings across successive contacts
 
 The client starts warning six seconds after the scheduled crossing. The timeout gives the receiver 110 DAA from the later of that crossing and the Court's response anchor. If a late resolve gives the next receiver a fresh window for a crossing that was already due, the warning can show immediately with about 11 seconds left.
@@ -50,6 +66,18 @@ The main menu shows total fees, but it leaves out the network fees paid to creat
 
 ## Ideas to investigate
 
+### Fetch accepted-chain data just before the notification
+
+Send one full accepted-chain query early enough to reach the node around the moment the update becomes readable. The aim is to overlap the outbound leg with work the node is already doing. If the query arrives too early, it can return an empty update. Keep the notification-triggered fetch as a fallback and replay only the accepted chain from the current cursor.
+
+Try timing the query from `BlockAdded` or, for our own pending contact, from the observed time since submission. Make the early query optional and its timing and minimum interval configurable. Measure mainnet and Testnet-10 separately before choosing defaults, and compare nodes within each network. Size-matched testnet transfers showed some gains for resolve-sized spends, but the best trigger varied by node.
+
+Compare against two connections running the same baseline, then measure actual move and contact replay. Keep the median, large wins and losses, extra requests, empty replies, and disagreements about the first accepting block.
+
+### Try a browser version of Pong
+
+A hosted web app would make it easier to join a match from a link. Hosting also raises questions about wallet signing, recovery, and what the server needs to do on behalf of the browser. The terminal is a big part of the game's appeal. A browser prototype would be worth trying if the easier entry is enough to justify a different feel and another client to maintain.
+
 ### Version the game code for configurable timeouts
 
 Let the host choose a bounded response timeout when creating a match. Give matches with more balls a longer default, since crossings can cluster and each contact needs its own accepted proof. A longer timeout gives players room to catch up, but also makes a player wait longer when the opponent has left. Show the chosen timeout alongside the wager before the guest approves.
@@ -74,13 +102,13 @@ That replay isn't used today to decide whether to replace an opponent's **pendin
 
 ### One press, one transaction
 
-One press moves the paddle one cell and sends one transaction. No held moves, no autorepeat.
+The original design gave each keyboard press its own txs, making the client a faithful representation of Kaspa true reactivity. Key batches and held moves were reluctantly introduced because to the apparent infeasibility of the above, unless one is willing to pay sizeable fees at least.
 
-The original design gave each move its own acceptance time on Kaspa. That matters when a ball reaches the paddle between two moves. If one move is accepted before the crossing and the other afterward, only the first counts. A batch gives both steps the same timestamp. Separate transactions let the chain decide which individual moves made it in time, without the client choosing which presses to group.
+This paternalism imposed by the client, while having its merit, is definitely not done enthusiastically, and if conditions allow it, I believe one press one transaction is the way to go.
 
-A low-rate trial is possible with today's contract. At normal play speed, each pending move occupies a lane, and a contact proof needs the receiver's lanes with accepted timestamps. [More lanes and a smaller Court](#more-lanes-and-a-smaller-court) would help absorb bursts, but every extra output adds funding and storage costs.
+Implementing this without harming something is difficult because lanes get clogged up quickly. [More lanes and a smaller Court](#more-lanes-and-a-smaller-court) would help absorb bursts, but every extra output adds funding and storage costs. The tradeoffs do not seem to be worth it barring a prominent optimization.
 
-Sustaining that pace likely needs changes in both Argent and Kaspa. [Sharing the Lane template](#carry-one-template-for-several-inputs) would keep each extra input from carrying another copy of the code. [P2MR or reliable same-block composition](#reveal-only-the-covenant-branch-being-used) could make routine spends smaller or let setup and complex actions fit into several transactions without a separate wait for each one.
+Sustaining a high pace game with this limitation, without the fees skyrocketing, likely needs changes in both Argent and Kaspa. [Sharing the Lane template](#carry-one-template-for-several-inputs) would keep each extra input from carrying another copy of the code. [P2MR or reliable same-block composition](#reveal-only-the-covenant-branch-being-used) could make routine spends smaller or let setup and complex actions fit into several transactions without a separate wait for each one.
 
 [DAA expiry](#give-transactions-a-daa-expiry) could let a contact resolve a closed bank of moves while another bank takes new presses. Compare a limited trial with batching on mainnet, including what players feel, how often contacts wait, and what a match costs.
 
@@ -121,6 +149,14 @@ A delayed proof can leave the other client drawing a provisional trajectory. Whe
 Compare the ball the opponent actually saw with the accepted correction. Consider making unresolved contacts clearer and smoothing the change when play resumes. A hard proof deadline could limit the window, but it would also leave less room for a player whose transaction is genuinely slow.
 
 ## Waiting for Kaspa or Argent support
+
+### Use publishing-block DAA for move and contact timing
+
+Pong uses the accepting block's DAA as its clock for moves and contacts, so the time between mining and acceptance shows up in the game. If a Kaspa hard fork exposes the publishing block's DAA to covenants, Pong could use it as that clock instead. Moves could count from when they were mined, and a contact could anchor the ball's new trajectory at publication. Our mainnet measurements suggest this could save **about 0.7 seconds** if Pong can also see publication early enough to react.
+
+Storing publishing DAA in every UTXO would add data to Kaspa's entire UTXO set for a feature with no clear network-wide need yet. Nodes would also have to carry the value through validation, storage, sync, and reorgs, choosing the same publishing block whenever a transaction is mined more than once. That is a real storage and bookkeeping cost.
+
+Pong itself would need to accommodate various edge cases and more frequent reorgs. How to handle those is still open, but the potential to make play more responsive is clear.
 
 ### Give transactions a DAA expiry
 
