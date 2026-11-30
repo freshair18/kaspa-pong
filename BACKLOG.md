@@ -150,6 +150,12 @@ Compare the ball the opponent actually saw with the accepted correction. Conside
 
 ## Waiting for Kaspa or Argent support
 
+### Fetch only the accepted transactions Pong needs
+
+Pong currently asks for the full accepted-chain update, including unrelated transactions. Once Kaspa offers a more targeted RPC, use it for live play and reconnects. A filtered chain query could follow the active Court and queue covenant IDs. A richer `UtxosChanged` feed could also work if it reports the full sequence of spends and creations, including outputs created and spent between updates. A net UTXO diff can hide a paddle move that a later transaction already spent.
+
+Pong needs the relevant transactions in acceptance order, their accepting DAA, and the spent-output data it uses for replay. It also needs a way to resume from a cursor and undo changes after a reorg. Keep `Full` as a fallback for older nodes and flows the new RPC cannot cover. Before switching, compare both paths through a reconnect and reorg, and check how much bandwidth and replay time the narrower response saves without introducing extra per-transaction requests.
+
 ### Use publishing-block DAA for move and contact timing
 
 Pong uses the accepting block's DAA as its clock for moves and contacts, so the time between mining and acceptance shows up in the game. If a Kaspa hard fork exposes the publishing block's DAA to covenants, Pong could use it as that clock instead. Moves could count from when they were mined, and a contact could anchor the ball's new trajectory at publication. Our mainnet measurements suggest this could save **about 0.7 seconds** if Pong can also see publication early enough to react.
