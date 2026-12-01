@@ -54,6 +54,10 @@ The in-game legend explains the white playing paddle and the red target. When a 
 
 A new player currently needs to know about `keygen` before they can get to the menu. Put **Create a wallet** and **Open an existing wallet** at the start. Show the network and receiving address before funding, and make it easy to reopen the same wallet. Keep the explicit CLI path. Watch for accidental duplicate wallets, overwrites, and mainnet/testnet confusion.
 
+### Protect saved wallets with a password
+
+Encrypt the saved signing key so someone who copies the wallet file still needs the password to use it. Unlock once before playing, since Pong needs to sign moves and contacts during a match. Work out when to lock it again, how to upgrade existing wallets, and what players need to back up to recover access if they forget the password.
+
 ### Make controls and menus easier to learn
 
 Players missed that they could hold a movement key. Even after finding it, they were unsure when to hold and when to tap. Explain the current controls in the game. Holding a direction can group repeated steps into fewer batches. A burst of separate taps can leave all three movement lanes waiting on transactions, which makes the paddle feel less responsive.
