@@ -66,6 +66,10 @@ The main menu shows total fees, but it leaves out the network fees paid to creat
 
 ## Ideas to investigate
 
+### Try a prominent score inside the court
+
+The original Pong puts large score digits inside the court. Try that in our terminal court so the score is easy to read at a glance. Keep the ball and paddles visible whenever they cross a digit, and see how it feels in a live game, especially with multiple balls. Does it suit the terminal look, or does it make the court feel crowded?
+
 ### Fetch accepted-chain data just before the notification
 
 Send one full accepted-chain query early enough to reach the node around the moment the update becomes readable. The aim is to overlap the outbound leg with work the node is already doing. If the query arrives too early, it can return an empty update. Keep the notification-triggered fetch as a fallback and replay only the accepted chain from the current cursor.
