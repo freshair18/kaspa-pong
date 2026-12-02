@@ -64,6 +64,10 @@ Players missed that they could hold a movement key. Even after finding it, they 
 
 Review option names and grouping for queue creation, consolidation, game and advanced settings, and wallet actions. Give players a short Help option they can find from the menu. A single relevant tip on the completion screen could cover something they just encountered. For example, explain when to hold a movement key, or what happens to an idle queue set when it is included in consolidation.
 
+### Show the preset range when choosing a manual ball speed
+
+Add a hint just below the manual speed choices, such as **Preset speeds range from 5 to 8 DAA per ball step (lower is faster).** This gives players a starting point when adjusting the speed.
+
 ### Include reusable queue setup in the main menu fee total
 
 The main menu shows total fees, but it leaves out the network fees paid to create reusable queue sets. Include those fees when the sets are created, and count each setup fee only once even if the set is used in several matches.
