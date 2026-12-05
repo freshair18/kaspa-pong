@@ -944,13 +944,13 @@ fn import_wallet(terminal: &super::terminal::Terminal, network: &str) -> super::
             else {
                 break;
             };
-            terminal.draw_with_panels("IMPORT WALLET", Some("Deriving receiving address…"), None)?;
+            terminal.draw_with_panels("IMPORT WALLET", Some("Deriving game address…"), None)?;
             let wallet = Wallet::import_mnemonic(mnemonic.clone(), &passphrase)?;
             let identity = super::node::wallet::public_identity(network, &wallet.player)?;
             let address = identity["address"].as_str().ok_or("wallet address unavailable")?;
             let passphrase_state = if wallet.bip39_passphrase().is_some() { "Entered" } else { "None" };
             let frame = format!(
-                "IMPORT WALLET · CHECK ADDRESS\nCompare this address with the original wallet’s first receiving address.\nA different BIP39 passphrase produces a different wallet.\n\nNetwork: {network}\nBIP39 passphrase: {passphrase_state}\nReceiving address:\n{address}\n\nEnter: continue to wallet name · Esc: edit passphrase"
+                "IMPORT WALLET · CHECK ADDRESS\nCompare this address with the original wallet’s first receiving address.\nA different BIP39 passphrase produces a different wallet.\n\nNetwork: {network}\nBIP39 passphrase: {passphrase_state}\nGame address:\n{address}\n\nEnter: continue to wallet name · Esc: edit passphrase"
             );
             terminal.begin_prompt()?;
             loop {
@@ -1000,7 +1000,7 @@ fn show_created_wallet(
     };
     let heading = if imported { "Wallet imported" } else { "Wallet created" };
     let body = format!(
-        "{heading}\n\nNetwork: {network}\nSaved to:\n{}\n\nReceiving address:\n{address}\n\nPlayer public key:\n{public_key}\n\n{backup}\n\nEnter: continue to main menu · Esc: back",
+        "{heading}\n\nNetwork: {network}\nSaved to:\n{}\n\nGame address:\n{address}\n\nPlayer public key:\n{public_key}\n\n{backup}\n\nEnter: continue to main menu · Esc: back",
         path.display()
     );
     let terminal = super::terminal::Terminal::new()?;
@@ -1303,7 +1303,7 @@ fn identity_frame(player: Option<&MenuIdentity>, details: bool) -> String {
     let queue_summary = super::node::queue_service::Service::wallet_summary(&player.network, &player.public_key);
     let queue_balance = queue_summary.map_or(0, |(_, balance)| balance);
     let reserved = super::node::reservations::reserved().ok();
-    let (other_total, other_available, discovery) = match player.other_balance.lock().as_deref() {
+    let (other_total, other_spendable, discovery) = match player.other_balance.lock().as_deref() {
         Ok(OtherAddressBalance::Known(balance)) => {
             (balance_amount(balance, None), reserved.as_deref().and_then(|reserved| balance_amount(balance, Some(reserved))), "")
         }
@@ -1311,23 +1311,18 @@ fn identity_frame(player: Option<&MenuIdentity>, details: bool) -> String {
         Ok(OtherAddressBalance::Scanning) => (Some(0), Some(0), " · Scanning other addresses"),
         _ => (Some(0), Some(0), " · Other addresses unavailable"),
     };
-    let (total, available) = match player.balance.lock() {
+    let (total, spendable, game_funds) = match player.balance.lock() {
         Ok(state) => {
-            let available = reserved
-                .map(|reserved| balance_text(&state, Some(&reserved), other_available))
-                .unwrap_or_else(|| "Unavailable".into());
+            let for_unreserved = |extra| {
+                reserved.as_deref().map_or_else(|| "Unavailable".into(), |reserved| balance_text(&state, Some(reserved), extra))
+            };
             let total = balance_text(&state, None, other_total.and_then(|amount| queue_balance.checked_add(amount)));
-            (total, available)
+            (total, for_unreserved(other_spendable), for_unreserved(Some(0)))
         }
-        Err(_) => ("Unavailable".into(), "Unavailable".into()),
+        Err(_) => ("Unavailable".into(), "Unavailable".into(), "Unavailable".into()),
     };
     let queues = queue_summary
-        .map(|(count, balance)| {
-            format!(
-                "Reusable queues: {count} sets · {} KAS\nQueue balances exclude wager funds held in a running game.\n",
-                format_kas(balance)
-            )
-        })
+        .map(|(count, balance)| format!("Reusable queues: {count} sets · {} KAS\n", format_kas(balance)))
         .unwrap_or_default();
     let width = crossterm::terminal::size().map(|(w, _)| w.saturating_sub(1) as usize).unwrap_or(79).max(1);
     let address = player
@@ -1339,7 +1334,7 @@ fn identity_frame(player: Option<&MenuIdentity>, details: bool) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     let header = format!(
-        "Wallet: {} · {}\nReceiving address:\n{address}\nTotal balance: {total}{discovery}\nAvailable: {available}\n{queues}",
+        "Wallet: {} · {}\nGame address:\n{address}\nTotal balance: {total}{discovery}\nSpendable: {spendable}\nGame funds: {game_funds}\n{queues}",
         player.wallet_name, player.network
     );
     if details {
@@ -1347,8 +1342,9 @@ fn identity_frame(player: Option<&MenuIdentity>, details: bool) -> String {
             .filter(|&amount| amount > 0)
             .map(|amount| format!("Other receive and change addresses: {} KAS\n", format_kas(amount)))
             .unwrap_or_default();
+        let queue_note = if queue_summary.is_some() { "Queue balances exclude wagers held in running games.\n" } else { "" };
         format!(
-            "{header}{other}Available includes spendable coins on discovered addresses. Games use your receiving address.\n\nPlayer public key:\n{}\n",
+            "{header}{other}{queue_note}Spendable includes coins on discovered addresses.\nGame funds are spendable coins at your game address.\n\nPlayer public key:\n{}\n",
             player.public_key
         )
     } else {
@@ -2376,14 +2372,15 @@ mod tests {
         assert!(main.contains("Total balance: Loading..."));
         assert!(main.contains(address) && !main.contains("public-key"));
         let frame = super::navigation_frame(super::MenuPage::Wallet, Some(&player), GameSettings::default(), 8);
-        assert!(frame.contains(&format!("Receiving address:\n{address}")));
+        assert!(frame.contains(&format!("Game address:\n{address}")));
         assert!(frame.contains("Player public key:\npublic-key"));
         assert!(frame.contains("Total balance: Loading..."));
-        assert!(frame.contains("Available: Loading..."));
+        assert!(frame.contains("Spendable: Loading..."));
+        assert!(frame.contains("Game funds: Loading..."));
         assert!(main.contains("1  Host") && main.contains("2  Join"));
     }
     #[test]
-    fn total_balance_includes_reusable_queues_and_available_excludes_reservations() {
+    fn wallet_balances_distinguish_spendable_coins_from_game_funds() {
         use kaspa_consensus_core::{
             Hash,
             tx::{TransactionOutpoint, UtxoEntry},
@@ -2413,7 +2410,11 @@ mod tests {
         };
         let frame = super::identity_frame(Some(&player), true);
         assert!(frame.contains("Total balance: 10.25000001 KAS"));
-        assert!(frame.contains("Available: 7.25000001 KAS"));
+        assert!(frame.contains("Spendable: 7.25000001 KAS"));
+        assert!(frame.contains("Game funds: 3.25000001 KAS"));
+        let main = super::menu_frame(Some(&player), GameSettings::default(), 8);
+        assert!(main.contains("Spendable: 7.25000001 KAS"));
+        assert!(main.contains("Game funds: 3.25000001 KAS"));
         assert!(frame.contains("Other receive and change addresses: 7 KAS"));
     }
     #[test]

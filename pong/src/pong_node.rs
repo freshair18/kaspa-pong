@@ -129,7 +129,7 @@ enum Command {
         #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=300))]
         wait_secs: u64,
     },
-    /// Print the public player key and receiving address. Does not connect or spend.
+    /// Print the public player key and game address. Does not connect or spend.
     Address,
     /// Send sompi from the selected wallet to a Kaspa address.
     Send { address: String, amount_sompi: u64 },

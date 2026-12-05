@@ -282,7 +282,7 @@ impl ScreenFrame {
                 });
             code_block = code_start || code_continuation;
             let identifier_label = match text.trim() {
-                "Wallet address:" | "Receiving address:" => Some(RowStyle::Address),
+                "Wallet address:" | "Game address:" => Some(RowStyle::Address),
                 "Player public key:" => Some(RowStyle::PublicKey),
                 _ => None,
             };

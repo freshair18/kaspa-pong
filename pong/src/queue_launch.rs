@@ -1333,10 +1333,10 @@ pub async fn consolidate(c: &Config, wallet: Option<&Wallet>, connection: &node:
     let inputs = if include_queues {
         format!("Close {closed_count} idle queue set(s) and combine the proceeds with {ordinary_count} ordinary wallet output(s).")
     } else {
-        format!("Move {ordinary_count} ordinary wallet output(s) into one output at your receiving address.")
+        format!("Move {ordinary_count} ordinary wallet output(s) into one output at your game address.")
     };
     let body = format!(
-        "{inputs}\n\nTransactions: {}\nTotal network fee: {} KAS\nReturn to receiving address: {} KAS",
+        "{inputs}\n\nTransactions: {}\nTotal network fee: {} KAS\nReturn to game address: {} KAS",
         steps.len(),
         menu::format_kas(fee),
         menu::format_kas(returned),
