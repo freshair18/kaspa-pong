@@ -836,6 +836,27 @@ pub(crate) struct GameHint {
 pub(crate) const GAME_HINTS: &[GameHint] = &[
     GameHint {
         section: "WALLET",
+        title: "The wallet file password controls unlocking",
+        detail: "Set an optional password when creating or importing a wallet. It protects the saved file and leaves the receiving address the same. Password and recovery inputs are visible as you type. Press F2 or Alt+H to hide or show them.",
+        location: "Startup → Create a wallet or Import wallet",
+        tip: "F2 or Alt+H hides or shows wallet input.",
+    },
+    GameHint {
+        section: "WALLET",
+        title: "The 25th word changes the wallet",
+        detail: "The optional BIP39 passphrase is entered separately from the 24 recovery words. Use the original passphrase exactly, including spaces. Pong creates wallets with none. Compare the receiving address before saving an import.",
+        location: "Startup → Import wallet",
+        tip: "Leave the BIP39 passphrase blank for a wallet created in Pong.",
+    },
+    GameHint {
+        section: "WALLET",
+        title: "Find the recovery details for your wallet",
+        detail: "Reveal the recovery phrase to see the 24 words and whether a BIP39 passphrase is set. A released single-key wallet has no recovery phrase, so keep a backup of its wallet file.",
+        location: "Wallet → Show recovery phrase",
+        tip: "Find your recovery words and BIP39 passphrase in Wallet.",
+    },
+    GameHint {
+        section: "WALLET",
         title: "Your unused queue balance carries over",
         detail: "A payout settles the wager. Your unused queue balance can fund another match once settlement finishes. Total balance includes queue funds, while Available shows ordinary wallet coins free of reservations.",
         location: "Wallet → Reusable queues",
@@ -851,7 +872,7 @@ pub(crate) const GAME_HINTS: &[GameHint] = &[
     GameHint {
         section: "WALLET",
         title: "Choose what consolidation spends",
-        detail: "Ordinary-only consolidation merges wallet coins and leaves queues funded. Including idle queues closes those sets and returns their balances to your wallet. Active and reserved sets are excluded.",
+        detail: "Consolidate to move funds from discovered receive and change addresses to your fixed receiving address for games. You can also include idle queues, which closes those sets and returns their balances. Active and reserved sets are excluded.",
         location: "Wallet → Consolidate available wallet coins",
         tip: "Including idle queues in consolidation closes them.",
     },
