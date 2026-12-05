@@ -586,26 +586,27 @@ fn build_send_with_fee(
     fee: SendFee,
 ) -> Result<(Transaction, u64)> {
     let receiving = p2pk(&pubkey(key));
-    prepare_amount(config, &receiving, &pay_to_address_script(destination), amount, coins, fee, |_| Ok(key), false)
+    let payment = TransactionOutput::new(amount, pay_to_address_script(destination));
+    prepare_amount(config, &receiving, payment, coins, fee, |_| Ok(key), false)
 }
 
 fn prepare_amount<'a>(
     config: &Config,
     receiving: &ScriptPublicKey,
-    destination: &ScriptPublicKey,
-    amount: u64,
+    payment: TransactionOutput,
     coins: &[Funding],
     fee: SendFee,
     key_for: impl Fn(&ScriptPublicKey) -> Result<&'a Keypair>,
     combine: bool,
 ) -> Result<(Transaction, u64)> {
+    let amount = payment.value;
     let price = |coins: &[Funding], total: u64| {
         let build = |fee| {
             let change = total
                 .checked_sub(amount)
                 .and_then(|value| value.checked_sub(fee))
                 .ok_or("selected coins cannot cover the send amount and fee")?;
-            let mut outputs = vec![TransactionOutput::new(amount, destination.clone())];
+            let mut outputs = vec![payment.clone()];
             if change > 0 {
                 outputs.push(TransactionOutput::new(change, receiving.clone()));
             }
@@ -774,7 +775,10 @@ fn build_wallet_send(
         if *script == receiving { Ok(&wallet.player) } else { keys.0.get(script).ok_or_else(|| "wallet signing key not found".into()) }
     };
     match amount {
-        Some(amount) => prepare_amount(config, &receiving, destination, amount, coins, fee, key_for, true),
+        Some(amount) => {
+            let payment = TransactionOutput::new(amount, destination.clone());
+            prepare_amount(config, &receiving, payment, coins, fee, key_for, true)
+        }
         None => build_sweep(config, destination, coins, fee, key_for),
     }
 }

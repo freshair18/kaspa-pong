@@ -1301,24 +1301,17 @@ fn reorged_lane_repairs(settlement: bool) {
     start_game(&mut f, a, b);
     let Some(QueueStage::Live(game)) = f.left.sessions[0].stage.clone() else { panic!() };
     let mut parents = vec![];
-    for lane in 1..=2 {
+    for (lane, cell) in game.sets[0].lanes.iter().enumerate().skip(1) {
         let funding = coin(90 + lane as u8, &f.guest);
-        let tx = reusable::command(b, &game.sets[0].lanes[lane], 1, &f.guest, std::slice::from_ref(&funding), 100_000).unwrap().0;
-        parents.push(AcceptedTx { tx, inputs: vec![game.sets[0].lanes[lane].utxo.clone(), funding.utxo] });
+        let tx = reusable::command(b, cell, 1, &f.guest, std::slice::from_ref(&funding), 100_000).unwrap().0;
+        parents.push(AcceptedTx { tx, inputs: vec![cell.utxo.clone(), funding.utxo] });
     }
     f.left.apply(a, &[], &[ChainBlock { hash: hash(3), daa: 130, transactions: parents.clone() }]).unwrap();
     let Some(QueueStage::Live(game)) = f.left.sessions[0].stage.clone() else { panic!() };
-    for lane in 1..=2 {
+    for (lane, cell) in game.sets[0].lanes.iter().enumerate().skip(1) {
         let funding = coin(93 + lane as u8, &f.guest);
-        let tx = reusable::command(b, &game.sets[0].lanes[lane], -1, &f.guest, std::slice::from_ref(&funding), 100_000).unwrap().0;
-        sign(
-            &mut f.left,
-            tx,
-            vec![game.sets[0].lanes[lane].utxo.clone(), funding.utxo],
-            Effect::Game { session: f.id },
-            vec![],
-            false,
-        );
+        let tx = reusable::command(b, cell, -1, &f.guest, std::slice::from_ref(&funding), 100_000).unwrap().0;
+        sign(&mut f.left, tx, vec![cell.utxo.clone(), funding.utxo], Effect::Game { session: f.id }, vec![], false);
         f.left.signed.last_mut().unwrap().authorization.purpose = "move".into();
     }
     f.left.apply(a, &[hash(3)], &[ChainBlock { hash: hash(4), daa: 131, transactions: parents }]).unwrap();
@@ -1368,8 +1361,7 @@ fn reorged_lane_repairs(settlement: bool) {
         let stage = f.left.sessions[0].stage.clone().unwrap();
         let QueueStage::Collecting { result, sets } = &stage else { panic!() };
         let mut busy = f.left.clone();
-        for lane in 1..=2 {
-            let cell = &sets[0].lanes[lane];
+        for (lane, cell) in sets[0].lanes.iter().enumerate().skip(1) {
             let coin = coin(220 + lane as u8, &f.guest);
             let pending = reusable::command(b, cell, -1, &f.guest, std::slice::from_ref(&coin), 100_000).unwrap().0;
             busy.authorize(
