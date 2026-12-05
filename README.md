@@ -27,13 +27,13 @@ For the covenant actors and the flow of a match, see [How Pong works on Kaspa](p
 
 ## Play a mainnet match
 
-Use the same client release on both computers. Each player creates their own wallet once.
+Use the same client release on both computers. Each player opens Pong and chooses **Create a wallet**. Enter a password to encrypt the wallet, or leave it blank to open it without a password.
 
 ```powershell
-.\pong.exe --network mainnet keygen --out wallets/player/wallet.json
+.\pong.exe --network mainnet
 ```
 
-Send KAS to the printed `kaspa:` address. For a first match at the defaults, budget 5 KAS for your wager, 5 KAS for the queue reserve, and extra for network fees. Once the funds arrive, open the menu.
+The creation screen shows the wallet file, network, receiving address, and public key before you continue. Back up the wallet file and keep its password if you set one. Send KAS to the displayed `kaspa:` address. For a first match at the defaults, budget 5 KAS for your wager, 5 KAS for the queue reserve, and extra for network fees. On later launches, choose **Wallet → Open an existing wallet** or pass the wallet name directly.
 
 ```powershell
 .\pong.exe player --network mainnet
@@ -42,6 +42,8 @@ Send KAS to the printed `kaspa:` address. For a first match at the defaults, bud
 1. The host presses **1** and shares the displayed game code.
 2. The guest presses **2**, pastes the code, and presses **Enter**. Review the terms and fee. By default, the offer is approved after five seconds. Press **Enter** to approve early or **Esc** to cancel. Set **Advanced settings → Invitation auto-accept** to **0** for manual approval.
 3. Move with **↑ / ↓** or **W / S**. The host plays on the right. On Windows, **M** toggles sound. **Esc** opens the leave prompt. Leaving a live match can cost you the wager.
+
+Press **6** in the main menu to browse hints with the arrow keys. In **Advanced settings → Move batching**, enter a window from 0–1000 ms. The default is 250 ms. Zero sends one paddle step per tap and ignores held-key repeats. During a match, **B** toggles batching for new inputs.
 
 ### Game settings
 

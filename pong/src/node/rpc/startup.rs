@@ -229,10 +229,20 @@ impl<B: Backend> Owner<B> {
     }
 }
 
+#[derive(Clone, Default)]
+pub(in crate::node) struct TransactionRpcs(Arc<tokio::sync::RwLock<()>>);
+
+impl TransactionRpcs {
+    pub(in crate::node) fn start(&self) -> std::result::Result<tokio::sync::OwnedRwLockReadGuard<()>, &'static str> {
+        self.0.clone().try_read_owned().map_err(|_| "wallet is shutting down; no transaction RPC started")
+    }
+}
+
 /// Cloneable client-lifetime owner. Connection work is single-flight; no state
 /// mutex is held across RPCs and callers never borrow the owner for a scan.
 pub struct Connection<B: Backend = Kaspa> {
     shared: Arc<std::sync::Mutex<Shared<B>>>,
+    transaction_rpcs: TransactionRpcs,
 }
 struct Shared<B: Backend> {
     owner: Option<Owner<B>>,
@@ -243,7 +253,7 @@ struct Shared<B: Backend> {
 }
 impl<B: Backend> Clone for Connection<B> {
     fn clone(&self) -> Self {
-        Self { shared: self.shared.clone() }
+        Self { shared: self.shared.clone(), transaction_rpcs: self.transaction_rpcs.clone() }
     }
 }
 impl<B: Backend + Default> Default for Connection<B> {
@@ -262,7 +272,14 @@ impl<B: Backend> Connection<B> {
                 broadcast_nodes: None,
                 indexed,
             })),
+            transaction_rpcs: TransactionRpcs::default(),
         }
+    }
+
+    /// Hold this guard until the session runtime stops. Waiting writers also
+    /// prevent new transaction calls from starting during the drain.
+    pub async fn drain_transaction_rpcs(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.transaction_rpcs.0.clone().write_owned().await
     }
 
     /// Only use this peer for read-only UTXO checks until the chain probe passes.
@@ -403,9 +420,49 @@ impl<B: Backend> Connection<B> {
     }
 }
 
+impl Connection {
+    pub(in crate::node) fn begin_transaction_rpc(&self) -> std::result::Result<tokio::sync::OwnedRwLockReadGuard<()>, &'static str> {
+        self.transaction_rpcs.start()
+    }
+
+    pub async fn submit(&self, node: &Node, tx: &Transaction) -> Result<Hash> {
+        self.submit_pending_transaction(node, tx, vec![], false).await.map_err(Into::into)
+    }
+
+    pub(in crate::node) async fn submit_pending_transaction(
+        &self,
+        node: &Node,
+        tx: &Transaction,
+        stale_spends: Vec<super::broadcast::ReplacementCandidate>,
+        timeout: bool,
+    ) -> super::broadcast::SubmissionResult {
+        node.submit_with_stale_spends(tx, stale_spends, timeout, Some(&self.transaction_rpcs)).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn transaction_drain_waits_only_for_active_transaction_work_and_blocks_new_calls() {
+        let connection = Connection::<Kaspa>::default();
+        let detached_connection = connection.clone();
+        let active = detached_connection.begin_transaction_rpc().unwrap();
+        let mut draining = std::pin::pin!(connection.drain_transaction_rpcs());
+        let interrupted = std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(draining.as_mut(), cx).is_pending());
+            assert!(connection.begin_transaction_rpc().is_err());
+            std::task::Poll::Ready(())
+        });
+        interrupted.await;
+        drop(active);
+        let shutdown = draining.await;
+        assert!(detached_connection.begin_transaction_rpc().is_err());
+        drop(shutdown);
+        assert!(connection.begin_transaction_rpc().is_ok());
+    }
+
     #[tokio::test]
     async fn indexed_lookup_uses_warmed_peer_before_chain_probe_finishes() {
         #[derive(Clone, Default)]

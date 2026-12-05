@@ -8,9 +8,11 @@ use kaspa_consensus_core::{
     tx::{MutableTransaction, Transaction, TransactionOutput},
 };
 use kaspa_txscript::{pay_to_address_script, script_builder::ScriptBuilder};
+use ring::{aead, pbkdf2};
 use secp256k1::{Keypair, Secp256k1, SecretKey};
 use serde::{Deserialize, Serialize};
-use std::{io::Write, path::Path};
+use std::{io::Write, num::NonZeroU32, path::Path};
+use zeroize::Zeroizing;
 
 /// A standard P2PK input executes one Schnorr signature (100,000 script units).
 /// Ten compute-budget units, plus the per-input allowance, cover that execution.
@@ -26,8 +28,52 @@ struct StoredWallet {
     fee_key: Option<String>,
 }
 
+const SEALED_VERSION: u32 = 2;
+const WALLET_CONTEXT: &[u8] = b"Kaspa Pong wallet v2";
+const WALLET_ROUNDS: NonZeroU32 = NonZeroU32::new(600_000).unwrap();
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EncryptedWallet {
+    version: u32,
+    salt: [u8; 16],
+    nonce: [u8; 12],
+    ciphertext: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub struct PasswordRequired;
+
+impl std::fmt::Display for PasswordRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This wallet is password protected. Open it in an interactive terminal.")
+    }
+}
+impl std::error::Error for PasswordRequired {}
+
+#[derive(Debug)]
+pub struct WalletAuthenticationFailed;
+
+impl std::fmt::Display for WalletAuthenticationFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Incorrect password or damaged wallet file")
+    }
+}
+impl std::error::Error for WalletAuthenticationFailed {}
+
+fn encryption_key(password: &str, salt: &[u8]) -> Result<aead::LessSafeKey> {
+    let mut key = Zeroizing::new([0u8; 32]);
+    pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, WALLET_ROUNDS, salt, password.as_bytes(), &mut *key);
+    Ok(aead::LessSafeKey::new(aead::UnboundKey::new(&aead::AES_256_GCM, &*key).map_err(|_| "invalid wallet encryption key")?))
+}
+
 pub struct Wallet {
     pub player: Keypair,
+}
+impl Drop for Wallet {
+    fn drop(&mut self) {
+        self.player.non_secure_erase();
+    }
 }
 impl Wallet {
     fn random_key() -> Result<Keypair> {
@@ -44,22 +90,65 @@ impl Wallet {
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        let stored: StoredWallet = serde_json::from_slice(&std::fs::read(path)?).map_err(|_| "invalid wallet file")?;
-        if stored.version != 1 {
-            return Err("unsupported wallet file version".into());
+        Self::load_with_password(path, None)
+    }
+
+    pub fn load_with_password(path: &Path, password: Option<&str>) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct Header {
+            version: u32,
         }
-        fn parse(text: &str) -> Result<Keypair> {
-            let secret: SecretKey = text.parse().map_err(|_| "invalid private key in wallet file")?;
-            Ok(Keypair::from_secret_key(&Secp256k1::new(), &secret))
-        }
-        let player = parse(&stored.player_key)?;
+        let contents = Zeroizing::new(std::fs::read(path)?);
+        let header: Header = serde_json::from_slice(&contents).map_err(|_| "invalid wallet file")?;
+        let mut secret = match header.version {
+            1 => {
+                let stored: StoredWallet = serde_json::from_slice(&contents).map_err(|_| "invalid wallet file")?;
+                let key = Zeroizing::new(stored.player_key);
+                key.parse().map_err(|_| "invalid private key in wallet file")?
+            }
+            SEALED_VERSION => {
+                let mut stored: EncryptedWallet = serde_json::from_slice(&contents).map_err(|_| "invalid wallet file")?;
+                if stored.ciphertext.len() != 32 + aead::MAX_TAG_LEN {
+                    return Err("invalid encrypted wallet length".into());
+                }
+                let password = password.ok_or(PasswordRequired)?;
+                let mut ciphertext = Zeroizing::new(std::mem::take(&mut stored.ciphertext));
+                let key = encryption_key(password, &stored.salt)?;
+                let plaintext = key
+                    .open_in_place(aead::Nonce::assume_unique_for_key(stored.nonce), aead::Aad::from(WALLET_CONTEXT), &mut ciphertext)
+                    .map_err(|_| WalletAuthenticationFailed)?;
+                SecretKey::from_slice(plaintext).map_err(|_| "invalid private key in wallet file")?
+            }
+            _ => return Err("unsupported wallet file version".into()),
+        };
+        let player = Keypair::from_secret_key(&Secp256k1::new(), &secret);
+        secret.non_secure_erase();
         Ok(Self { player })
     }
 
     pub fn save_new(&self, path: &Path) -> Result<()> {
+        let stored = StoredWallet { version: 1, player_key: self.player.secret_key().display_secret().to_string(), fee_key: None };
+        Self::persist_new(path, &stored)
+    }
+
+    pub fn save_new_encrypted(&self, path: &Path, password: &str) -> Result<()> {
+        if password.is_empty() {
+            return Err("Enter a nonempty wallet password.".into());
+        }
+        let mut salt = [0; 16];
+        let mut nonce = [0; 12];
+        getrandom::getrandom(&mut salt).map_err(|_| "operating system randomness is unavailable")?;
+        getrandom::getrandom(&mut nonce).map_err(|_| "operating system randomness is unavailable")?;
+        let key = encryption_key(password, &salt)?;
+        let mut ciphertext = Zeroizing::new(self.player.secret_bytes().to_vec());
+        key.seal_in_place_append_tag(aead::Nonce::assume_unique_for_key(nonce), aead::Aad::from(WALLET_CONTEXT), &mut *ciphertext)
+            .map_err(|_| "could not encrypt the wallet")?;
+        Self::persist_new(path, &EncryptedWallet { version: SEALED_VERSION, salt, nonce, ciphertext: std::mem::take(&mut ciphertext) })
+    }
+
+    fn persist_new(path: &Path, stored: &impl Serialize) -> Result<()> {
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
         std::fs::create_dir_all(parent)?;
-        let stored = StoredWallet { version: 1, player_key: self.player.secret_key().display_secret().to_string(), fee_key: None };
         // NamedTempFile is created with owner-only permissions on Unix. Persist
         // without replacement so an existing funded key can never be overwritten.
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;

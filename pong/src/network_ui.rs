@@ -41,9 +41,17 @@ pub fn auto_accept_seconds() -> u64 {
 pub fn set_auto_accept_seconds(seconds: u64) {
     AUTO_ACCEPT_SECONDS.store(seconds, Ordering::Relaxed);
 }
-/// A fixed collection window, not a debounce: repeat presses never reset it.
-/// OS autorepeat may start later than this bound, so one hold can still split.
 pub const MOVEMENT_BATCH_WINDOW: Duration = Duration::from_millis(250);
+pub const MAX_MOVE_BATCH_MS: u64 = 1000;
+static MOVE_BATCH_MS: AtomicU64 = AtomicU64::new(MOVEMENT_BATCH_WINDOW.as_millis() as u64);
+
+pub fn move_batch_ms() -> u64 {
+    MOVE_BATCH_MS.load(Ordering::Relaxed)
+}
+
+pub fn set_move_batch_ms(ms: u64) {
+    MOVE_BATCH_MS.store(ms.min(MAX_MOVE_BATCH_MS), Ordering::Relaxed);
+}
 
 #[cfg(test)]
 mod movement_collection_tests {
@@ -85,7 +93,7 @@ mod movement_collection_tests {
     }
     #[test]
     fn fast_iteration_preview_waits_for_renderer_and_code_rows_keep_their_colour() {
-        let ui = Frontend::new(false, false, 0, "testnet-10").unwrap();
+        let ui = Frontend::new(false, false, 0, "testnet-10", Arc::new(AtomicBool::new(true))).unwrap();
         let movement = Movement { direction: 1, pressed: Instant::now() };
         let tx = kaspa_consensus_core::Hash::from_bytes([19; 32]);
         {
@@ -134,6 +142,54 @@ mod movement_collection_tests {
         assert!(preview.ready_movement_batch(&queue, now + Duration::from_millis(249)).is_empty());
         assert_eq!(preview.ready_movement_batch(&queue, now + Duration::from_millis(250)).len(), 1);
     }
+    #[test]
+    fn unbatched_movement_registers_only_fresh_presses() {
+        use crate::terminal::{GameplayCommand, PromptKeyFilter};
+        use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+        let now = Instant::now();
+        let key = |kind| KeyEvent::new_with_kind(KeyCode::Char('w'), KeyModifiers::NONE, kind);
+        let mut keys = PromptKeyFilter::new(true);
+        let mut preview = InputPreview::with_window(Duration::ZERO);
+        for (offset, kind, expected) in [
+            (0, KeyEventKind::Press, true),
+            (1, KeyEventKind::Press, false),
+            (2, KeyEventKind::Repeat, false),
+            (3, KeyEventKind::Release, false),
+            (4, KeyEventKind::Press, true),
+        ] {
+            let pressed = now + Duration::from_millis(offset);
+            let accepted = keys.gameplay_with_repeat(key(kind), pressed).is_some_and(|(command, repeated)| {
+                assert_eq!(command, GameplayCommand::Up);
+                preview.register_move(Movement { direction: -1, pressed }, repeated)
+            });
+            assert_eq!(accepted, expected);
+        }
+        assert_eq!(preview.inputs.len(), 2);
+        assert_eq!(preview.toggle_move_batching(), Duration::ZERO);
+        let pressed = now + Duration::from_millis(5);
+        let (_, repeated) = keys.gameplay_with_repeat(key(KeyEventKind::Repeat), pressed).unwrap();
+        assert!(!preview.register_move(Movement { direction: -1, pressed }, repeated));
+    }
+
+    #[test]
+    fn configurable_window_and_toggle_preserve_queued_groups() {
+        let now = Instant::now();
+        let mut preview = InputPreview::with_window(Duration::from_millis(40));
+        let mut queue = VecDeque::new();
+        press(&mut preview, &mut queue, now, 1);
+        press(&mut preview, &mut queue, now + Duration::from_millis(1), 1);
+        assert_eq!(preview.toggle_move_batching(), Duration::ZERO);
+        let later = now + Duration::from_millis(5);
+        press(&mut preview, &mut queue, later, 1);
+        press(&mut preview, &mut queue, later + Duration::from_millis(1), 1);
+        assert!(preview.ready_movement_batch(&queue, now + Duration::from_millis(39)).is_empty());
+        assert_eq!(preview.ready_movement_batch(&queue, now + Duration::from_millis(40)).len(), 2);
+        queue.drain(..2);
+        assert_eq!(preview.ready_movement_batch(&queue, later + Duration::from_millis(1)).len(), 1);
+        assert_eq!(preview.toggle_move_batching(), Duration::from_millis(40));
+    }
+
     #[test]
     fn repeats_grow_the_batch_without_restarting_its_deadline() {
         let now = Instant::now();
@@ -249,6 +305,7 @@ mod movement_collection_tests {
         let ui = Frontend {
             input,
             quit: Arc::new(AtomicBool::new(false)),
+            navigation: Arc::new(tokio::sync::Notify::new()),
             stop: Arc::new(AtomicBool::new(false)),
             display: None,
             worker: None,
@@ -342,9 +399,26 @@ pub fn leave_match_decision(key: PromptKey) -> Option<bool> {
         _ => None,
     }
 }
+fn finish_leave_request(leave_prompt: &mut bool, active_match: bool, finished_match: bool) -> bool {
+    !active_match && std::mem::take(leave_prompt) && finished_match
+}
+
 #[cfg(test)]
 mod leave_match_tests {
     use super::*;
+    #[test]
+    fn escape_waiting_for_confirmation_exits_when_the_result_is_accepted() {
+        let mut leave_prompt = true;
+        assert!(!finish_leave_request(&mut leave_prompt, true, false));
+        assert!(leave_prompt, "a live match still requires confirmation");
+        assert!(finish_leave_request(&mut leave_prompt, false, true));
+        assert!(!finish_leave_request(&mut leave_prompt, false, true), "consume the request once");
+
+        leave_prompt = true;
+        assert!(!finish_leave_request(&mut leave_prompt, false, false), "a missing or rolled-back game is not a result");
+        assert!(!leave_prompt);
+    }
+
     #[test]
     fn only_fresh_enter_confirms_leaving() {
         assert_eq!(leave_match_decision(PromptKey::Enter), Some(true));
@@ -480,7 +554,7 @@ impl Setup {
                         back.store(true, Ordering::Relaxed);
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(33));
+                    std::thread::park_timeout(Duration::from_millis(33));
                 }
                 // Include cancellation keys queued while the final frame was
                 // being drawn before handing the terminal back to submission.
@@ -529,11 +603,15 @@ impl Setup {
         self.back.load(Ordering::Relaxed)
     }
     pub fn finish(mut self) -> bool {
+        self.stop_worker();
+        self.cancelled()
+    }
+    fn stop_worker(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
             let _ = worker.join();
         }
-        self.cancelled()
     }
     /// Only wrap cancellable reads/preparation, never required writes/submits.
     pub async fn read<T>(&self, future: impl std::future::Future<Output = T>) -> Option<T> {
@@ -549,7 +627,13 @@ impl Setup {
         }
     }
     pub fn set_status(&self, message: &str) {
-        *self.status.lock().unwrap_or_else(|e| e.into_inner()) = message.to_string();
+        let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        if *status != message {
+            *status = message.to_string();
+            if let Some(worker) = &self.worker {
+                worker.thread().unpark();
+            }
+        }
     }
 }
 #[cfg(test)]
@@ -614,10 +698,7 @@ mod setup_cancel_tests {
 }
 impl Drop for Setup {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        self.stop_worker();
     }
 }
 
@@ -742,6 +823,199 @@ pub fn completed_frame(
     );
     let (outcome, body) = report.split_once('\n').expect("completed frame has an outcome and a body");
     format!("{outcome}\n{fees}\n{body}")
+}
+
+pub(crate) struct GameHint {
+    pub section: &'static str,
+    pub title: &'static str,
+    pub detail: &'static str,
+    pub location: &'static str,
+    tip: &'static str,
+}
+
+pub(crate) const GAME_HINTS: &[GameHint] = &[
+    GameHint {
+        section: "WALLET",
+        title: "Your unused queue balance carries over",
+        detail: "A payout settles the wager. Your unused queue balance can fund another match once settlement finishes. Total balance includes queue funds, while Available shows ordinary wallet coins free of reservations.",
+        location: "Wallet → Reusable queues",
+        tip: "Unused queue funds carry over after settlement.",
+    },
+    GameHint {
+        section: "WALLET",
+        title: "Withdraw excess funds and keep the queue",
+        detail: "Open an idle set and withdraw the amount above its protected buffer. Close the idle set if you want the remaining balance back in your wallet and do not plan to reuse it.",
+        location: "Wallet → Reusable queues",
+        tip: "Withdraw unused queue funds without closing the set.",
+    },
+    GameHint {
+        section: "WALLET",
+        title: "Choose what consolidation spends",
+        detail: "Ordinary-only consolidation merges wallet coins and leaves queues funded. Including idle queues closes those sets and returns their balances to your wallet. Active and reserved sets are excluded.",
+        location: "Wallet → Consolidate available wallet coins",
+        tip: "Including idle queues in consolidation closes them.",
+    },
+    GameHint {
+        section: "WALLET",
+        title: "Raise the fee allowance when a match needs it",
+        detail: "If a game has used up its fee allowance, Game status shows what has been paid and what has been authorized. Increase the allowance there to let the client authorize further game transactions.",
+        location: "Wallet → Game status / fee budget",
+        tip: "You can raise an exhausted match fee allowance.",
+    },
+    GameHint {
+        section: "ADVANCED",
+        title: "Review every wager before joining",
+        detail: "Set Invitation auto-accept to 0 if you want to approve every join manually. The default starts a five-second countdown after you submit the game code. Review the wager and fee before it expires.",
+        location: "Advanced settings → Invitation auto-accept",
+        tip: "Set invitation auto-accept to 0 for manual approval.",
+    },
+    GameHint {
+        section: "ADVANCED",
+        title: "Tune smoothness separately from move latency",
+        detail: "Playback buffering smooths uneven chain updates. A higher base gives the ball animation more room to absorb gaps and adds display delay. Move batching controls how long input can wait before transaction preparation.",
+        location: "Advanced settings → Playback buffering",
+        tip: "Playback buffering trades display delay for smoothness.",
+    },
+    GameHint {
+        section: "ADVANCED",
+        title: "More broadcast nodes still send one transaction",
+        detail: "Broadcasting to several nodes sends the same signed transaction through different routes. This can improve the odds of a quick submission without multiplying on-chain fees. Choose 1 to use just the primary node.",
+        location: "Advanced settings → Transaction broadcast nodes",
+        tip: "Broadcasting to more nodes does not multiply fees.",
+    },
+    GameHint {
+        section: "ADVANCED",
+        title: "Set the reserve for new queues and refills",
+        detail: "Queue reserve target sets how much reserve Pong aims for when creating or refilling a set. Funds above the protected floor can cover moves and contacts. Adjust an existing idle set through Reusable queues.",
+        location: "Advanced settings → Queue reserve target",
+        tip: "Queue reserve target applies to new sets and refills.",
+    },
+    GameHint {
+        section: "MATCH",
+        title: "Read the red and blue paddle markers",
+        detail: "Red shows where your queued moves are aiming. The playing paddle moves as the chain accepts those steps. A brief blue highlight means a chain reorganization adjusted the paddle position.",
+        location: "the paddle legend during a match",
+        tip: "Blue means the chain adjusted the paddle position.",
+    },
+    GameHint {
+        section: "MATCH",
+        title: "Hold for long moves and tap for precision",
+        detail: "Hold a direction with batching on to group repeated steps into fewer paid transactions and leave room in the movement lanes. Tap for small adjustments. With batching off, each step can cost a separate fee, and rapid taps can add up quickly. Holding a key in batched mode can still cost fees across several batches.",
+        location: "Advanced settings → Move batching. Set a nonzero window to use B in a match.",
+        tip: "Hold with batching on. Unbatched taps can get costly.",
+    },
+    GameHint {
+        section: "MATCH",
+        title: "Leaving the court keeps the match active",
+        detail: "Returning to the menu leaves the wager in play and the response timer running. Check its progress under Game status. Pong still handles timeout and settlement automatically while the wallet stays open.",
+        location: "Wallet → Game status / fee budget",
+        tip: "The response timer keeps running after you leave.",
+    },
+    GameHint {
+        section: "WALLET",
+        title: "Keep the wallet file and its password",
+        detail: "The receiving address and public key let you identify the wallet. To spend or recover funds on another device, back up the wallet file itself and keep its password if you set one.",
+        location: "the wallet creation receipt",
+        tip: "Back up the wallet file itself, not just its address.",
+    },
+];
+
+static NEXT_COMPLETION_HINT: AtomicU64 = AtomicU64::new(0);
+
+fn completion_tip(first_hint: u64, elapsed: Duration) -> &'static str {
+    GAME_HINTS[(first_hint.wrapping_add(elapsed.as_secs() / 8) % GAME_HINTS.len() as u64) as usize].tip
+}
+
+const BLUE_PADDLE_LEGEND: &str = "Blue: paddle adjusted";
+
+fn paddle_legend(debug: bool, pending: usize) -> String {
+    let mut legend = format!("White: play | {BLUE_PADDLE_LEGEND} | Red: target");
+    if debug {
+        if pending > 0 {
+            legend.push_str(&format!(" ({pending})"));
+        }
+        legend.push_str(" | Gray: accepted");
+    }
+    legend
+}
+
+#[cfg(test)]
+#[test]
+fn paddle_legend_explains_blue_in_normal_and_debug_views() {
+    for (debug, pending) in [(false, 0), (false, 2), (true, 2)] {
+        let legend = paddle_legend(debug, pending);
+        assert!(legend.contains("Blue: paddle adjusted"));
+        assert!(legend.contains("Red: target"));
+    }
+}
+
+fn batching_header(window: Duration, can_toggle: bool) -> String {
+    if !can_toggle {
+        "BATCH OFF".into()
+    } else if window.is_zero() {
+        "BATCH OFF · B: enable".into()
+    } else {
+        format!("BATCH ON · {} ms · B: toggle", window.as_millis())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn batching_header_keeps_mode_visible_in_short_courts() {
+    use crate::terminal::{RowStyle, ScreenFrame};
+
+    let court = ["PONG", "SCORE", "", "+----------------------------------+"]
+        .into_iter()
+        .chain(std::iter::repeat_n("|                                  |", 16))
+        .chain(["+----------------------------------+", "Controls", "Metrics", "Status"])
+        .collect::<Vec<_>>()
+        .join("\n");
+    for (window, can_toggle, expected) in [
+        (Duration::ZERO, false, "BATCH OFF"),
+        (Duration::ZERO, true, "BATCH OFF · B: enable"),
+        (Duration::from_millis(80), true, "BATCH ON · 80 ms · B: toggle"),
+    ] {
+        let header = batching_header(window, can_toggle);
+        assert_eq!(header, expected);
+        let frame = format!("{header} | {court}");
+        let screen = ScreenFrame::compose(&frame, Some("ACCEPTED MOVE\ntxid"), None, (80, 23));
+        assert_eq!(screen.rows[0].style, RowStyle::Heading);
+        assert!(screen.rows[0].text.contains(expected));
+        assert!(screen.rows.iter().any(|row| row.text.trim() == "txid"));
+    }
+}
+
+fn receipt_with_tip(frame: &str, first_hint: u64, elapsed: Duration) -> String {
+    let (outcome, details) = frame.split_once('\n').unwrap_or((frame, ""));
+    format!("{outcome}\nTip · {}\n{details}", completion_tip(first_hint, elapsed))
+}
+
+#[cfg(test)]
+#[test]
+fn completion_tips_rotate_and_stay_above_the_rematch_footer() {
+    use crate::terminal::{RowStyle, ScreenFrame};
+
+    let tip = |seconds| completion_tip(0, Duration::from_secs(seconds));
+    assert_eq!(completion_tip(1, Duration::ZERO), tip(8));
+    assert_eq!(tip(0), tip(7));
+    for (i, hint) in GAME_HINTS.iter().enumerate() {
+        assert_eq!(tip(i as u64 * 8), hint.tip);
+    }
+    assert_eq!(tip(GAME_HINTS.len() as u64 * 8), tip(0));
+
+    let receipt = "You won!\nFinal score: LEFT 6 — RIGHT 4\nNetwork fees paid\nPayout accepted\n------------------------------\nREMATCH\nEsc: main menu";
+    for height in [10, 20, 25] {
+        let frame = ScreenFrame::compose(
+            &receipt_with_tip(receipt, 0, Duration::ZERO),
+            Some("ACCEPTED PAYOUT\nexample-txid"),
+            Some("Chain reorganization"),
+            (64, height),
+        );
+        assert_eq!(frame.rows[1].style, RowStyle::Tip);
+        assert!(frame.rows[1].text.contains(tip(0)));
+        assert!(frame.rows.iter().any(|row| row.text.starts_with("REMATCH")));
+        assert_eq!(frame.rows[usize::from(height) - 2].text.trim_end(), "example-txid");
+    }
 }
 
 /// Keep personal fees above the court, independent of hit/countdown notices.
@@ -1371,20 +1645,45 @@ pub struct Movement {
 #[derive(Clone)]
 struct PreviewInput {
     movement: Movement,
+    batch_window: Duration,
     transaction: Option<kaspa_consensus_core::Hash>,
     issued: bool,
     issued_batch: Option<kaspa_consensus_core::Hash>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct InputPreview {
     inputs: std::collections::VecDeque<PreviewInput>,
+    configured_window: Duration,
+    next_window: Duration,
+}
+impl Default for InputPreview {
+    fn default() -> Self {
+        Self::with_window(MOVEMENT_BATCH_WINDOW)
+    }
 }
 impl InputPreview {
+    fn with_window(window: Duration) -> Self {
+        Self { inputs: Default::default(), configured_window: window, next_window: window }
+    }
+    fn toggle_move_batching(&mut self) -> Duration {
+        self.next_window = if !self.next_window.is_zero() { Duration::ZERO } else { self.configured_window };
+        self.next_window
+    }
     pub fn push(&mut self, movement: Movement) -> bool {
-        self.inputs.push_back(PreviewInput { movement, transaction: None, issued: false, issued_batch: None });
+        self.inputs.push_back(PreviewInput {
+            movement,
+            batch_window: self.next_window,
+            transaction: None,
+            issued: false,
+            issued_batch: None,
+        });
         true
     }
+    fn register_move(&mut self, movement: Movement, repeated: bool) -> bool {
+        (!repeated || !self.next_window.is_zero()) && self.push(movement)
+    }
+
     pub fn submitted(&mut self, pressed: Instant, transaction: kaspa_consensus_core::Hash) {
         if let Some(input) = self.inputs.iter_mut().find(|input| input.movement.pressed == pressed) {
             input.transaction = Some(transaction);
@@ -1423,6 +1722,9 @@ impl InputPreview {
             return vec![first.clone()];
         };
         let origin = &self.inputs[first_index];
+        if !origin.issued && origin.batch_window.is_zero() {
+            return vec![first.clone()];
+        }
         queue
             .iter()
             .zip(self.inputs.iter().skip(first_index))
@@ -1433,7 +1735,7 @@ impl InputPreview {
                     && if origin.issued {
                         origin.issued_batch.is_some() && input.issued_batch == origin.issued_batch
                     } else {
-                        !input.issued
+                        !input.issued && input.batch_window == origin.batch_window
                     }
             })
             .map(|(movement, _)| movement.clone())
@@ -1444,8 +1746,10 @@ impl InputPreview {
     pub fn ready_movement_batch(&self, queue: &std::collections::VecDeque<Movement>, now: Instant) -> Vec<Movement> {
         let batch = self.movement_batch(queue);
         let Some(first) = batch.first() else { return batch };
-        let issued = self.inputs.iter().any(|input| input.movement.pressed == first.pressed && input.issued);
-        if issued || batch.len() == MAX_MOVE_STEPS as usize || now.saturating_duration_since(first.pressed) >= MOVEMENT_BATCH_WINDOW {
+        let input = self.inputs.iter().find(|input| input.movement.pressed == first.pressed);
+        let issued = input.is_some_and(|input| input.issued);
+        let window = input.map_or(self.next_window, |input| input.batch_window);
+        if issued || batch.len() == MAX_MOVE_STEPS as usize || now.saturating_duration_since(first.pressed) >= window {
             batch
         } else {
             Vec::new()
@@ -1499,7 +1803,10 @@ impl InputPreview {
                 }
                 !noop
             });
-            let eligible = inputs.iter().map(|input| !input.issued && waiting.contains(&input.movement.pressed)).collect::<Vec<_>>();
+            let eligible = inputs
+                .iter()
+                .map(|input| !input.issued && !input.batch_window.is_zero() && waiting.contains(&input.movement.pressed))
+                .collect::<Vec<_>>();
             if !inputs.iter().zip(&eligible).any(|(input, eligible)| *eligible && input.movement.direction == -1)
                 || !inputs.iter().zip(&eligible).any(|(input, eligible)| *eligible && input.movement.direction == 1)
             {
@@ -1736,7 +2043,7 @@ mod rematch_request_tests {
     use super::*;
     #[test]
     fn invalidating_offer_clears_an_already_queued_request() {
-        let ui = Frontend::new(false, false, 0, "devnet").unwrap();
+        let ui = Frontend::new(false, false, 0, "devnet", Arc::new(AtomicBool::new(true))).unwrap();
         for offer in [None, Some(RematchOffer::Guest)] {
             let mut shared = ui.rematch.lock().unwrap();
             shared.offer = offer;
@@ -1886,6 +2193,7 @@ type PlaybackClockFeed = Arc<Mutex<Option<(ClockSample, Option<u64>)>>>;
 pub struct Frontend {
     pub input: Receiver<Movement>,
     pub quit: Arc<AtomicBool>,
+    navigation: Arc<tokio::sync::Notify>,
     stop: Arc<AtomicBool>,
     display: Option<Arc<Mutex<Option<Display>>>>,
     worker: Option<JoinHandle<()>>,
@@ -1894,18 +2202,22 @@ pub struct Frontend {
     rematch: Arc<Mutex<RematchShared>>,
 }
 impl Frontend {
-    pub fn new(play: bool, interactive: bool, side: i64, network: &str) -> Result<Self> {
+    pub fn new(play: bool, interactive: bool, side: i64, network: &str, big_scores: Arc<AtomicBool>) -> Result<Self> {
         let debug_paddles = DEBUG_PADDLES.load(Ordering::Relaxed);
         use super::terminal::{GameplayCommand, gameplay_line};
         let (send, input) = mpsc::channel();
         let quit = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let clock_feed = Arc::new(Mutex::new(None::<(ClockSample, Option<u64>)>));
-        let preview = Arc::new(Mutex::new(InputPreview::default()));
+        let configured_window = Duration::from_millis(move_batch_ms());
+        let can_toggle_batching = !configured_window.is_zero();
+        let preview = Arc::new(Mutex::new(InputPreview::with_window(configured_window)));
+        let navigation = Arc::new(tokio::sync::Notify::new());
         let rematch = Arc::new(Mutex::new(RematchShared::default()));
         let mut frontend = Self {
             input,
             quit: quit.clone(),
+            navigation: navigation.clone(),
             stop: stop.clone(),
             display: None,
             worker: None,
@@ -1927,11 +2239,15 @@ impl Frontend {
             let runtime = tokio::runtime::Handle::try_current().ok();
             frontend.worker = Some(std::thread::spawn(move || {
                 let mut rematch_controls = RematchControls::default();
+                let mut preparing_rematch = None;
                 let mut current: Option<Display> = None;
                 let mut coherent: Option<Display> = None;
                 let mut playback = BufferedCourt::default();
                 let mut final_board = FinalBoard::default();
-                let mut effects = ascii::CourtEffects::default();
+                let mut receipt_started = None;
+                let mut first_receipt_hint = None;
+                let mut show_big_scores = big_scores.load(Ordering::Relaxed);
+                let mut effects = ascii::CourtEffects::with_big_scores(show_big_scores);
                 let mut audio = crate::sound::GameAudio::new();
                 let mut clock = ObservedClock::with_base(playback_base());
                 let mut notice = String::new();
@@ -1955,16 +2271,13 @@ impl Frontend {
                     let frame_gap = frame_started.saturating_duration_since(previous_frame);
                     previous_frame = frame_started;
                     if quit.load(Ordering::Relaxed) {
-                        let _ = terminal.draw_with_panels("Returning to main menu...\n\nFinishing game cleanup.", None, None);
-                        while !stop.load(Ordering::Relaxed) {
-                            std::thread::sleep(Duration::from_millis(20));
-                        }
                         break;
                     }
                     let latest = receive.lock().expect("display mutex").take();
                     if let Some(display) = latest {
                         let mut reset_playback = false;
                         let mut replay_correction = false;
+                        let mut correction = None;
                         reorg_notices.observe(display.last_reorg.as_ref(), Instant::now());
                         let game_reorg = display.last_reorg.as_ref().is_some_and(|event| {
                             event.affects_game()
@@ -1999,6 +2312,7 @@ impl Frontend {
                                 }
                                 if delta.score_changed || delta.opening_replay {
                                     reset_playback = true;
+                                    correction = Some(delta);
                                     replay_correction = matches!(display.stage, Stage::Live(_));
                                     effects.reset_timeline();
                                     audio.reset_timeline();
@@ -2033,12 +2347,15 @@ impl Frontend {
                             playback = BufferedCourt::default();
                         }
                         if display.ready {
-                            if reset_playback {
+                            if let Some(delta) = correction {
                                 crate::node::rpc::startup::diagnostic(
                                     &serde_json::json!({
                                         "type": "playback_correction", "accepted_snapshot_daa": display.daa,
                                         "visible_daa": clock.sample(now), "replay": replay_correction,
                                         "reset_playback": reset_playback, "buffer_daa": clock.reserve,
+                                        "observed_unix_ms": crate::node::client::now_ms(),
+                                        "score_changed": delta.score_changed, "opening_replayed": delta.opening_replay,
+                                        "previous_epoch": coherent.as_ref().map(|old| old.clock_epoch), "epoch": display.clock_epoch,
                                     })
                                     .to_string(),
                                 );
@@ -2110,16 +2427,15 @@ impl Frontend {
                     // Use only the current accepted state, never coherent/playback fallback.
                     let mut shared = rematch.lock().expect("rematch mutex");
                     let usable = current.as_ref().is_some_and(rematch_usable);
-                    if rematch_controls.sync(shared.offer.as_ref(), usable, shared.revision) && terminal.begin_prompt().is_err() {
-                        quit.store(true, Ordering::Relaxed);
-                        break;
+                    if rematch_controls.sync(shared.offer.as_ref(), usable, shared.revision) {
+                        terminal.begin_menu_page();
                     }
                     let rematch_active = usable && shared.offer.is_some();
                     let active_match = current.as_ref().is_some_and(|d| matches!(&d.stage, Stage::Live(s) if !s.court.state.ended()));
-                    if !active_match {
-                        leave_prompt = false;
-                    }
-                    if rematch_active {
+                    if finish_leave_request(&mut leave_prompt, active_match, usable) {
+                        shared.request = None;
+                        quit.store(true, Ordering::Relaxed);
+                    } else if rematch_active {
                         let keys = if matches!(shared.offer, Some(RematchOffer::Guest)) {
                             terminal.prompt_text_keys(Duration::ZERO)
                         } else {
@@ -2136,7 +2452,10 @@ impl Frontend {
                                         }
                                         key if shared.request.is_none() => {
                                             if let Some(request) = rematch_controls.key(key) {
+                                                let _ = terminal.draw_with_panels("REMATCH\n\nPreparing the next game…", None, None);
+                                                preparing_rematch = Some(shared.revision);
                                                 shared.request = Some(request);
+                                                navigation.notify_one();
                                             }
                                         }
                                         _ => {}
@@ -2147,6 +2466,7 @@ impl Frontend {
                         }
                     }
 
+                    let rematch_transition = rematch_active && preparing_rematch == Some(shared.revision);
                     drop(shared);
                     let was_leaving = leave_prompt;
                     if leave_prompt {
@@ -2170,7 +2490,7 @@ impl Frontend {
                     let commands = if rematch_active || was_leaving || quit.load(Ordering::Relaxed) {
                         Vec::new()
                     } else {
-                        match terminal.gameplay_commands() {
+                        match terminal.gameplay_inputs() {
                             Ok(commands) => commands,
                             Err(_) => {
                                 quit.store(true, Ordering::Relaxed);
@@ -2178,7 +2498,7 @@ impl Frontend {
                             }
                         }
                     };
-                    for command in commands {
+                    for (command, repeated) in commands {
                         if command == GameplayCommand::Exit {
                             if active_match {
                                 leave_prompt = true;
@@ -2197,6 +2517,16 @@ impl Frontend {
                             notice_at = Instant::now();
                             continue;
                         }
+                        if command == GameplayCommand::ToggleMoveBatching {
+                            preview.lock().expect("preview mutex").toggle_move_batching();
+                            continue;
+                        }
+                        if command == GameplayCommand::ToggleBigScores {
+                            show_big_scores = !big_scores.fetch_xor(true, Ordering::Relaxed);
+                            effects.set_big_scores(show_big_scores);
+                            final_board.clear();
+                            continue;
+                        }
                         let direction = match command {
                             GameplayCommand::Up => -1,
                             GameplayCommand::Down => 1,
@@ -2213,7 +2543,9 @@ impl Frontend {
                         } else {
                             let movement = Movement { direction, pressed: Instant::now() };
                             let mut preview = preview.lock().expect("preview mutex");
-                            preview.push(movement.clone());
+                            if !preview.register_move(movement.clone(), repeated) {
+                                continue;
+                            }
                             if send.send(movement.clone()).is_err() {
                                 preview.discard(movement.pressed);
                                 notice = "Input not sent: game worker has stopped.".into();
@@ -2226,6 +2558,15 @@ impl Frontend {
                     let columns = crossterm::terminal::size().map(|(w, _)| w.saturating_sub(3) as usize).unwrap_or(128);
                     let mut start_frame = None;
                     let mut showing_receipt = false;
+                    if quit.load(Ordering::Relaxed) {
+                        let _ = terminal.draw_with_panels("Returning to main menu…", None, None);
+                        navigation.notify_one();
+                        break;
+                    }
+                    if rematch_transition {
+                        std::thread::park_timeout(Duration::from_millis(33));
+                        continue;
+                    }
                     let mut drawn = None;
                     let frame = if let Some(d) = &current {
                         let frame_time = Instant::now();
@@ -2340,6 +2681,7 @@ impl Frontend {
                                             extra_impacts,
                                             extra_goal_notices,
                                             hold_final_balls,
+                                            big_scores: show_big_scores,
                                             ..Default::default()
                                         },
                                     )
@@ -2380,16 +2722,16 @@ impl Frontend {
                                         &accepted.accepted_previews,
                                         Instant::now(),
                                     );
-                                    let gray = if debug_paddles { " | Gray: accepted" } else { "" };
                                     let shown_y = if side == 0 { view.world.left_y } else { view.world.right_y };
                                     let show_target = y != shown_y;
-                                    let legend = if count > 0 && debug_paddles {
-                                        format!("White: play{gray} | Red: target ({count})")
-                                    } else {
-                                        format!("White: play{gray} | Red: target")
-                                    };
+                                    let reorg_paddles = paddle_reorg_until.map(|until| until.is_some_and(|until| frame_time < until));
+                                    let legend = paddle_legend(debug_paddles, count);
                                     let status = if d.contact_status.is_some() {
-                                        status.to_owned()
+                                        if reorg_paddles.contains(&true) {
+                                            format!("{status} | {BLUE_PADDLE_LEGEND}")
+                                        } else {
+                                            status.to_owned()
+                                        }
                                     } else if status.is_empty() {
                                         legend
                                     } else {
@@ -2402,16 +2744,18 @@ impl Frontend {
                                         ascii::FrameText {
                                             status: &status,
                                             title: &title,
-                                            controls: "Up/Down or W/S: move; M: sound; Esc: menu (no refund)",
+                                            controls: if can_toggle_batching {
+                                                "↑/↓ or W/S: move · B: batch · G: big scores · M: sound · Esc: leave"
+                                            } else {
+                                                "↑/↓ or W/S: move · G: big scores · M: sound · Esc: leave"
+                                            },
                                             footer: &footer,
                                         },
                                         ascii::CourtPresentation {
                                             columns,
                                             fractional_daa,
                                             accepted_paddles: own_world.as_ref().map(|w| (w.left_y, w.right_y)),
-                                            reorg_paddles: std::array::from_fn(|side| {
-                                                paddle_reorg_until[side].is_some_and(|until| frame_time < until)
-                                            }),
+                                            reorg_paddles,
                                             debug_paddles,
                                             sparkles: true,
                                             countdown_pulse: true,
@@ -2421,6 +2765,7 @@ impl Frontend {
                                             extra_impacts,
                                             extra_goal_notices,
                                             hold_final_balls,
+                                            big_scores: show_big_scores,
                                             ..Default::default()
                                         },
                                     )
@@ -2538,13 +2883,26 @@ impl Frontend {
                     } else {
                         format!("Game fees: waiting for history | {frame}")
                     };
+                    let frame = if !leave_prompt && !showing_receipt && drawn.as_ref().is_some_and(|game| game.world.is_some()) {
+                        let window = preview.lock().expect("preview mutex").next_window;
+                        format!("{} | {frame}", batching_header(window, can_toggle_batching))
+                    } else {
+                        frame
+                    };
+                    let now = Instant::now();
+                    let frame = if showing_receipt {
+                        let first = *first_receipt_hint.get_or_insert_with(|| NEXT_COMPLETION_HINT.fetch_add(1, Ordering::Relaxed));
+                        receipt_with_tip(&frame, first, now.saturating_duration_since(*receipt_started.get_or_insert(now)))
+                    } else {
+                        receipt_started = None;
+                        frame
+                    };
                     let width = crossterm::terminal::size().map(|(w, _)| w.saturating_sub(1) as usize).unwrap_or(79);
                     let frame = if rematch_active {
                         wrap_rematch_frame(&frame, width)
                     } else {
                         frame.lines().map(|line| line.chars().take(width).collect::<String>()).collect::<Vec<_>>().join("\n")
                     };
-                    let now = Instant::now();
                     let reorg_notice = reorg_notices.visible(now);
                     let correction_notice = correction_notice
                         .as_ref()
@@ -2613,7 +2971,7 @@ impl Frontend {
                             .to_string(),
                         );
                     }
-                    std::thread::sleep(Duration::from_millis(33));
+                    std::thread::park_timeout(Duration::from_millis(33));
                 }
             }));
         } else if interactive {
@@ -2671,6 +3029,9 @@ impl Frontend {
     }
     pub fn rematch_requested(&self) -> bool {
         self.rematch.lock().expect("rematch mutex").request.is_some()
+    }
+    pub async fn navigation_requested(&self) {
+        self.navigation.notified().await;
     }
     pub fn update(&self, display: Display) {
         if let Some(latest) = &self.display {
@@ -2784,6 +3145,7 @@ impl Drop for Frontend {
         self.quit.store(true, Ordering::Relaxed);
         self.stop.store(true, Ordering::Relaxed);
         if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
             let _ = worker.join();
         }
     }

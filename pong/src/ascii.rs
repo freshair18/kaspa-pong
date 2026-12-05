@@ -108,6 +108,7 @@ pub struct CourtPresentation {
     pub extra_goal_notices: [Option<GoalNotice>; MAX_BALLS - 1],
     pub result: Option<Finish>,
     pub hold_final_balls: bool,
+    pub big_scores: bool,
 }
 impl Default for CourtPresentation {
     fn default() -> Self {
@@ -126,6 +127,7 @@ impl Default for CourtPresentation {
             extra_goal_notices: [None; MAX_BALLS - 1],
             result: None,
             hold_final_balls: false,
+            big_scores: true,
         }
     }
 }
@@ -167,15 +169,18 @@ pub(crate) fn court_frame_with_world(
         }
         frames.push(single_ball_frame(snapshot, world, daa, text, selected, index)?);
     }
-    Ok(merge_ball_frames(&frames, text.footer))
+    let score =
+        presentation.result.as_ref().map_or((world.left_score, world.right_score), |result| (result.left_score, result.right_score));
+    Ok(merge_ball_frames(&frames, text.footer, presentation.big_scores.then_some(score)))
 }
 
 /// Compose independently interpolated ball layers. A terminal cell has one
 /// foreground color; the lowest ball slot wins an overlap, above all text.
-fn merge_ball_frames(frames: &[String], footer: &str) -> String {
+fn merge_ball_frames(frames: &[String], footer: &str, score: Option<(i64, i64)>) -> String {
     if frames.is_empty() {
         return String::new();
     }
+    let digits = score.map(|(left, right)| [score_digits(left), score_digits(right)]);
     let layers: Vec<Vec<Vec<char>>> = frames.iter().map(|frame| frame.lines().map(|line| line.chars().collect()).collect()).collect();
     let priority = |ch| match ch {
         ch if ball_dots(ch).is_some() => 100,
@@ -204,10 +209,24 @@ fn merge_ball_frames(frames: &[String], footer: &str) -> String {
                         selected = ch;
                     }
                 }
-                out.push(match selected {
-                    '\u{ef30}' => ' ',
-                    '\u{ef31}' => ':',
-                    ch => ch,
+                out.push(match (selected, &digits) {
+                    (' ', Some(digits)) if (5..10).contains(&row) => {
+                        let width = line.len() - 2;
+                        digits
+                            .iter()
+                            .zip([1 + width / 4, 1 + 3 * width / 4])
+                            .find_map(|(digit, center)| {
+                                let glyph = &digit[row - 5];
+                                column
+                                    .checked_sub(center.saturating_sub(glyph.len() / 2))
+                                    .and_then(|offset| glyph.get(offset))
+                                    .copied()
+                            })
+                            .unwrap_or(' ')
+                    }
+                    ('\u{ef30}', _) => ' ',
+                    ('\u{ef31}', _) => ':',
+                    (ch, _) => ch,
                 });
             }
         } else if row == 22 && frames.len() > 1 {
@@ -236,6 +255,52 @@ fn merge_ball_frames(frames: &[String], footer: &str) -> String {
         out.push('\n');
     }
     out
+}
+
+fn score_digits(score: i64) -> [Vec<char>; 5] {
+    const DIGITS: [[u8; 5]; 10] = [
+        [7, 5, 5, 5, 7],
+        [2, 6, 2, 2, 7],
+        [7, 1, 7, 4, 7],
+        [7, 1, 7, 1, 7],
+        [5, 5, 7, 1, 1],
+        [7, 4, 7, 1, 7],
+        [7, 4, 7, 5, 7],
+        [7, 1, 2, 2, 2],
+        [7, 5, 7, 5, 7],
+        [7, 5, 7, 1, 7],
+    ];
+    let score = score.max(0).to_string();
+    std::array::from_fn(|row| {
+        let mut glyphs = Vec::new();
+        for digit in score.bytes() {
+            if !glyphs.is_empty() {
+                glyphs.push(' ');
+            }
+            let bits = DIGITS[usize::from(digit - b'0')][row];
+            glyphs.extend([4, 2, 1].into_iter().map(|bit| if bits & bit == 0 { ' ' } else { '▒' }));
+        }
+        glyphs
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn court_scores_support_two_digits_and_stay_behind_sprites() {
+    let ball = '\u{28ff}';
+    let second_ball = '\u{ebff}';
+    let mut first = vec![" ".repeat(34); 20];
+    let mut second = first.clone();
+    first[5].replace_range(10..11, &ball.to_string());
+    first[5].replace_range(7..8, "█");
+    second[5].replace_range(24..25, &second_ball.to_string());
+    let frame = merge_ball_frames(&[first.join("\n"), second.join("\n")], "", Some((12, 8)));
+    let row = frame.lines().nth(5).unwrap().chars().collect::<Vec<_>>();
+    assert_eq!(row[7], '█');
+    assert_eq!(row[10], ball);
+    assert_eq!(row[24], second_ball);
+    assert_eq!(&row[11..=12], &['▒'; 2]);
+    assert_eq!(&row[25..=26], &['▒'; 2]);
 }
 
 /// Decode every ball palette without requiring the terminal/node feature.
@@ -753,11 +818,17 @@ impl GoalNotices {
 
 /// Ephemeral presentation state: flashes use wall time, goal motion uses
 /// continuous playback time. It never participates in simulation or settlement.
-#[derive(Default)]
 pub struct CourtEffects {
     balls: [BallEffects; MAX_BALLS],
     count: usize,
     final_dissolve: Option<FinalDissolve>,
+    big_scores: bool,
+}
+
+impl Default for CourtEffects {
+    fn default() -> Self {
+        Self::with_big_scores(true)
+    }
 }
 
 struct FinalDissolve {
@@ -767,6 +838,14 @@ struct FinalDissolve {
 }
 
 impl CourtEffects {
+    pub(crate) fn with_big_scores(big_scores: bool) -> Self {
+        Self { balls: Default::default(), count: 0, final_dissolve: None, big_scores }
+    }
+
+    pub(crate) fn set_big_scores(&mut self, enabled: bool) {
+        self.big_scores = enabled;
+    }
+
     pub fn reset_timeline(&mut self) {
         for ball in &mut self.balls {
             ball.reset_timeline();
@@ -815,7 +894,11 @@ impl CourtEffects {
                 ready.then(|| ball.finished_frame(result, text, columns, now, hold)).flatten()
             })
             .collect();
-        (!frames.is_empty()).then(|| self.dissolve_final_balls(merge_ball_frames(&frames, footer), result, columns, now))
+        (!frames.is_empty()).then(|| {
+            let score = self.big_scores.then_some((result.left_score, result.right_score));
+            let frame = merge_ball_frames(&frames, footer, score);
+            self.dissolve_final_balls(frame, result, columns, now)
+        })
     }
 
     pub(crate) fn final_goal_in_flight(&self, result: &Finish, columns: usize) -> bool {
@@ -1191,6 +1274,25 @@ mod visual_collision {
     fn faces(columns: usize) -> (usize, usize) {
         let column = |post| (post as f64 * (columns - 1) as f64 / (COURT_WIDTH - 1) as f64).round() as usize;
         (2 * (column(LEFT_CONTACT_X) + 1), 2 * column(RIGHT_CONTACT_X))
+    }
+
+    #[test]
+    fn hiding_big_scores_preserves_the_score_header_and_final_animation() {
+        let now = Instant::now();
+        let mut s = snapshot(0, 0, -10);
+        s.court.state.right_score = s.court.state.win_score - 1;
+        let before = project(&s, 107).unwrap().world;
+        let result = project(&s, 108).unwrap().world.result();
+        let frame = render(&s, 107, CourtPresentation { big_scores: false, ..Default::default() });
+        assert!(!frame.contains('▒'));
+        assert!(frame.lines().nth(1).unwrap().contains("RIGHT"));
+        assert_eq!(dots(&frame), dots(&render(&s, 107, CourtPresentation::default())));
+
+        let mut effects = CourtEffects::with_big_scores(false);
+        effects.observe(&s, &before, 107, now);
+        let frame = effects.finished_frame(&result, "PONG", "", "", 58, now).unwrap();
+        assert!(!frame.contains('▒'));
+        assert!(frame.lines().nth(1).unwrap().contains("RIGHT"));
     }
 
     #[test]

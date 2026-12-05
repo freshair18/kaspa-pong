@@ -30,6 +30,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub struct HostOfferCheckpoint {
+    cursor: Hash,
+    daa: u64,
+    outputs: Vec<Funding>,
+}
+
 #[derive(Clone)]
 pub struct GameSummary {
     pub id: Hash,
@@ -244,6 +250,7 @@ pub fn gameplay_timing(phase: &str, txid: Hash, fields: serde_json::Value) {
 struct Inner {
     book: Mutex<Book>,
     view: Mutex<View>,
+    wallet_totals: Mutex<(usize, u64)>,
     selection: Mutex<Option<Hash>>,
     path: PathBuf,
     config: Config,
@@ -263,6 +270,15 @@ struct Inner {
 pub struct Service(Arc<Inner>);
 static SERVICES: OnceLock<Mutex<HashMap<String, Service>>> = OnceLock::new();
 impl Service {
+    /// Called after the wallet's client runtime has stopped its workers.
+    pub fn release_wallet(player: &Keypair) {
+        if let Some(services) = SERVICES.get() {
+            let mut services = services.lock().unwrap_or_else(|error| error.into_inner());
+            let owner = player.x_only_public_key().0;
+            services.retain(|_, service| service.0.player.x_only_public_key().0 != owner);
+        }
+    }
+
     pub fn rewrite_saved_journal(config: &Config, player: &Keypair) -> Result<()> {
         let path = queue_sets::path(config, player);
         let _lock = super::lock(&path)?;
@@ -328,6 +344,7 @@ impl Service {
         let service = Self(Arc::new(Inner {
             book: Mutex::new(book),
             view: Mutex::new(view),
+            wallet_totals: Mutex::new((0, 0)),
             selection: Mutex::new(None),
             path,
             config: config.clone(),
@@ -403,7 +420,13 @@ impl Service {
         Ok(self.0.book.lock().map_err(|_| "queue journal lock poisoned")?.existing_join(host))
     }
 
-    pub async fn reserve_host_offer(&self, code: HostCode, expected_guest: Option<Vec<u8>>) -> Result<()> {
+    pub fn host_session(&self, code: &HostCode) -> Option<Hash> {
+        let view = self.0.view.lock().unwrap_or_else(|error| error.into_inner());
+        view.sessions.iter().rev().find(|session| &session.code == code).map(|session| session.id)
+    }
+
+    /// Read-only checks can be cancelled until the offer is ready to save.
+    pub async fn host_offer_checkpoint(&self) -> Result<Option<HostOfferCheckpoint>> {
         let idle = {
             let book = self.0.book.lock().map_err(|_| "queue journal lock poisoned")?;
             book.idle_checkpoint_cells()
@@ -417,23 +440,32 @@ impl Service {
                 return Ok(None);
             }
             let scripts = cells.into_iter().map(|(_, entry)| entry.script_public_key).collect::<Vec<_>>();
-            let found = node.utxos(&scripts).await?;
-            Ok::<_, Box<dyn std::error::Error>>(Some((cursor, daa, found)))
+            let outputs = node.utxos(&scripts).await?;
+            Ok::<_, Box<dyn std::error::Error>>(Some(HostOfferCheckpoint { cursor, daa, outputs }))
         }
         .await
         .unwrap_or_else(|error| {
             super::rpc::startup::diagnostic(&format!("host offer will follow the saved cursor: {error}"));
             None
         });
+        Ok(proof)
+    }
+
+    pub async fn reserve_host_offer(
+        &self,
+        code: HostCode,
+        expected_guest: Option<Vec<u8>>,
+        checkpoint: Option<HostOfferCheckpoint>,
+    ) -> Result<()> {
         self.edit(move |book| {
             // Save the idle checkpoint and the offer together, before revealing
             // the code. A new offer must never race with a separate checkpoint.
-            if let Some((cursor, daa, found)) = proof
+            if let Some(HostOfferCheckpoint { cursor, daa, outputs }) = checkpoint
                 && let Some(current) = book.idle_checkpoint_cells()
                 && book.needs_idle_checkpoint(cursor, daa)
             {
                 if !current.iter().all(|(outpoint, entry)| {
-                    found.iter().any(|coin| coin.outpoint == *outpoint && super::tracker::same_utxo(&coin.utxo, entry))
+                    outputs.iter().any(|coin| coin.outpoint == *outpoint && super::tracker::same_utxo(&coin.utxo, entry))
                 }) {
                     return Err("queues changed before the host offer was saved; retry Host".into());
                 }
@@ -480,6 +512,15 @@ impl Service {
         Ok(())
     }
     fn publish_book(&self, book: &Book, ready: bool, status: Option<String>) -> Result<()> {
+        // Menu redraws need two numbers, so keep them independent of the
+        // game view lock and its snapshot cloning.
+        let totals = book
+            .wallet
+            .records
+            .iter()
+            .filter(|record| record.phase != queue_sets::Phase::Closed)
+            .fold((0, 0u64), |(count, balance), record| (count + 1, balance.saturating_add(record.set.balance())));
+        *self.0.wallet_totals.lock().map_err(|_| "wallet totals lock poisoned")? = totals;
         let selected = *self.0.selection.lock().map_err(|_| "queue selection lock poisoned")?;
         let mut view = self.0.view.lock().map_err(|_| "queue view lock poisoned")?;
         view.ready = ready;
@@ -720,9 +761,8 @@ impl Service {
     pub fn wallet_summary(network: &str, owner: &str) -> Option<(usize, u64)> {
         let key = format!("{network}:{owner}");
         let service = SERVICES.get()?.lock().ok()?.get(&key)?.clone();
-        let view = service.snapshot();
-        let sets = view.records.iter().filter(|r| r.phase != queue_sets::Phase::Closed).collect::<Vec<_>>();
-        Some((sets.len(), sets.iter().map(|r| r.set.balance()).sum()))
+        let totals = *service.0.wallet_totals.lock().ok()?;
+        Some(totals)
     }
     async fn quote_mode<T: Send + 'static>(
         &self,
@@ -2135,6 +2175,7 @@ impl Service {
                 .map_err(|_| "journal lock poisoned")?
                 .source_parents(&tx, &authorization.inputs)
                 .map_err(|e| e.to_string())?;
+            let _transaction_rpc = self.0.connection.begin_transaction_rpc()?;
             if let Some(reason) = node.retry_source_wait(&tx, &authorization.inputs, &parents).await.map_err(|e| e.to_string())? {
                 gameplay_timing("submission_source_wait", id, serde_json::json!({"reason": reason, "purpose": authorization.purpose}));
                 self.0.refresh_chain.notify_one();
@@ -2213,7 +2254,7 @@ impl Service {
                 }),
             );
         }
-        match node.submit_with_stale_spends(&tx, stale_spends, timeout).await {
+        match self.0.connection.submit_pending_transaction(&node, &tx, stale_spends, timeout).await {
             Ok(_) => {
                 self.0.refresh_chain.notify_one();
                 if resolves || timeout {
@@ -2266,7 +2307,11 @@ impl Service {
                         .map_err(|_| "journal lock poisoned")?
                         .source_parents(&tx, &authorization.inputs)
                         .map_err(|e| e.to_string())?;
-                    if !node.sources_available(&tx, &authorization.inputs, &parents).await.map_err(|e| e.to_string())? {
+                    let inputs_available = {
+                        let _transaction_rpc = self.0.connection.begin_transaction_rpc()?;
+                        node.sources_available(&tx, &authorization.inputs, &parents).await.map_err(|e| e.to_string())?
+                    };
+                    if !inputs_available {
                         return Err("replacement inputs changed while checking the mempool conflict".into());
                     }
                     let player = self.0.player;

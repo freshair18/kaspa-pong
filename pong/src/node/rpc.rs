@@ -629,17 +629,19 @@ impl Node {
         Ok(self.delta(cursor).await?.added.last().map_or(cursor, |block| block.hash))
     }
     pub async fn submit(&self, tx: &Transaction) -> Result<Hash> {
-        self.submit_with_stale_spends(tx, vec![], false).await.map_err(Into::into)
+        self.submit_with_stale_spends(tx, vec![], false, None).await.map_err(Into::into)
     }
     pub(super) async fn submit_with_stale_spends(
         &self,
         tx: &Transaction,
         stale_spends: Vec<broadcast::ReplacementCandidate>,
         timeout: bool,
+        transaction_rpcs: Option<&startup::TransactionRpcs>,
     ) -> broadcast::SubmissionResult {
         if let Some(pool) = &self.broadcast {
-            return pool.submit(self, tx, stale_spends, timeout).await;
+            return pool.submit(self, tx, stale_spends, timeout, transaction_rpcs).await;
         }
+        let _transaction_rpc = transaction_rpcs.map(startup::TransactionRpcs::start).transpose()?;
         let returned = if stale_spends.is_empty() && !timeout {
             request(self.rpc.submit_transaction(RpcTransaction::from(tx), false)).await.map_err(|error| error.to_string())?
         } else {
