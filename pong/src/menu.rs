@@ -12,10 +12,11 @@ pub struct GameSettings {
     /// Zero selects the default winning score for the ball count.
     pub goal_limit: u8,
     pub stake_kas: u8,
+    pub big_scores: bool,
 }
 impl Default for GameSettings {
     fn default() -> Self {
-        Self { speed: GameSpeed::Fast, ball_count: 3, goal_limit: 0, stake_kas: 5 }
+        Self { speed: GameSpeed::Fast, ball_count: 3, goal_limit: 0, stake_kas: 5, big_scores: true }
     }
 }
 impl GameSettings {
@@ -80,7 +81,7 @@ pub fn format_kas(amount: u64) -> String {
     let fraction = fraction.trim_end_matches('0');
     if fraction.is_empty() { format!("{}", amount / 100_000_000) } else { format!("{}.{fraction}", amount / 100_000_000) }
 }
-fn balance_text(balance: &Balance, reserved: &[kaspa_consensus_core::tx::TransactionOutpoint]) -> String {
+fn balance_text(balance: &Balance, reserved: &[kaspa_consensus_core::tx::TransactionOutpoint], queue_balance: u64) -> String {
     match balance {
         Balance::Loading => "Loading...".into(),
         Balance::Unavailable => "Unavailable".into(),
@@ -88,7 +89,7 @@ fn balance_text(balance: &Balance, reserved: &[kaspa_consensus_core::tx::Transac
             let amount = coins
                 .iter()
                 .filter(|coin| !reserved.contains(&coin.outpoint))
-                .try_fold(0u64, |sum, coin| sum.checked_add(coin.utxo.amount));
+                .try_fold(queue_balance, |sum, coin| sum.checked_add(coin.utxo.amount));
             match amount {
                 Some(amount) => {
                     format!("{} KAS", format_kas(amount))
@@ -113,6 +114,8 @@ pub enum Action {
     ConfigureBroadcast,
     ConfigureAutoAccept,
     ConfigureReserveTarget,
+    ConfigureMoveBatching,
+    Logout,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum Prompt<T> {
@@ -154,6 +157,8 @@ pub fn action(
             "host" => '1',
             "join" => '2',
             "configure" => '3',
+            "hints" => '6',
+            "log out" | "logout" => '7',
             value if value.chars().count() == 1 => value.chars().next().unwrap(),
             _ => {
                 writeln!(out, "Choose one of the listed options.")?;
@@ -196,6 +201,13 @@ pub fn speed(input: &mut impl BufRead, out: &mut impl Write) -> io::Result<Optio
 fn speed_frame() -> &'static str {
     "Ball speed\nChoose a preset; the selected speed appears in Game settings.\n\n  1  Super Fast\n  2  Fast\n  3  Medium\n  4  Slow\n  0  Manual configure\n  Esc/q  Back · Number: choose (no Enter)"
 }
+fn manual_speed_frame() -> String {
+    let fastest = GameSpeed::SuperFast.tick_daa();
+    let slowest = GameSpeed::Slow.tick_daa();
+    format!(
+        "Manual speed\nLower values move the balls faster.\n\n  1–9  DAA ticks per ball step\nPresets range from {fastest} to {slowest} DAA per ball step.\n  Esc/q  Back · Number: choose (no Enter)"
+    )
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConfigurePage {
     Overview,
@@ -207,14 +219,30 @@ enum ConfigurePage {
 }
 fn configure_frame(settings: GameSettings, page: ConfigurePage) -> String {
     match page {
-        ConfigurePage::Overview => format!("Game settings\nUsed when hosting; joining uses the host's settings.\nChanges apply immediately for this session.\n\n  1  Speed ({})\n  2  Ball count ({})\n  3  First to win ({})\n  4  Wager ({} KAS per player)\n  Esc/q  Back · Number: choose (no Enter)", settings.speed.label(), settings.ball_count, settings.goals_label(), settings.stake_kas),
+        ConfigurePage::Overview => format!(
+            "Game settings\nMatch rules come from the host. Big scores apply to your screen.\nChanges apply immediately for this session.\n\n  1  Speed ({})\n  2  Ball count ({})\n  3  First to win ({})\n  4  Wager ({} KAS per player)\n  5  Big scores ({})\n  Esc/q  Back · Number: choose (no Enter)",
+            settings.speed.label(),
+            settings.ball_count,
+            settings.goals_label(),
+            settings.stake_kas,
+            if settings.big_scores { "On" } else { "Off" },
+        ),
         ConfigurePage::Speed => format!("{}\nSelected: {}", speed_frame(), settings.speed.label()),
-        ConfigurePage::ManualSpeed => "Manual speed\nLower values move the balls faster.\n\n  1–9  DAA ticks per ball step\n  Esc/q  Back · Number: choose (no Enter)".into(),
-        ConfigurePage::Balls => format!("Ball count (selected {})\n\n  1  One ball\n  2  Two balls\n  3  Three balls\n  4  Four balls\n  5  Five balls\n  6  Six balls\n  Esc/q  Back · Number: choose (no Enter)", settings.ball_count),
-        ConfigurePage::Wager => format!("Wager per player (selected {} KAS)\n\nEnter 6–254 whole KAS, or 5 for the default.\nBoth players stake the same amount; the winner receives the pot.\nNetwork fees are additional.\n\nEnter: apply · Esc/q: back", settings.stake_kas),
+        ConfigurePage::ManualSpeed => manual_speed_frame(),
+        ConfigurePage::Balls => format!(
+            "Ball count (selected {})\n\n  1  One ball\n  2  Two balls\n  3  Three balls\n  4  Four balls\n  5  Five balls\n  6  Six balls\n  Esc/q  Back · Number: choose (no Enter)",
+            settings.ball_count
+        ),
+        ConfigurePage::Wager => format!(
+            "Wager per player (selected {} KAS)\n\nEnter 6–254 whole KAS, or 5 for the default.\nBoth players stake the same amount; the winner receives the pot.\nNetwork fees are additional.\n\nEnter: apply · Esc/q: back",
+            settings.stake_kas
+        ),
         ConfigurePage::Goals => {
             let auto = format!("Auto · First to {} goals", GameSettings { goal_limit: 0, ..settings }.win_score());
-            format!("First to win ({})\n\n  0  {auto}\n  1–9  Goals to win\n  Esc/q  Back · Number: choose (no Enter)", settings.goals_label())
+            format!(
+                "First to win ({})\n\n  0  {auto}\n  1–9  Goals to win\n  Esc/q  Back · Number: choose (no Enter)",
+                settings.goals_label()
+            )
         }
     }
 }
@@ -233,6 +261,7 @@ fn configure_key(settings: &mut GameSettings, page: &mut ConfigurePage, key: Pro
                 '2' => *page = ConfigurePage::Balls,
                 '3' => *page = ConfigurePage::Goals,
                 '4' => *page = ConfigurePage::Wager,
+                '5' => settings.big_scores = !settings.big_scores,
                 _ => {}
             },
             ConfigurePage::Speed if ch == '0' => *page = ConfigurePage::ManualSpeed,
@@ -365,10 +394,11 @@ pub fn interactive_configure(settings: &mut GameSettings) -> io::Result<Prompt<(
                 }
             }
             let previous = page;
+            let previous_settings = *settings;
             if let Some(result) = configure_prompt_key(settings, &mut page, key, || terminal.begin_prompt())? {
                 return Ok(result);
             }
-            invalid = page == previous;
+            invalid = page == previous && *settings == previous_settings;
             if page != previous {
                 draft.clear();
             }
@@ -552,19 +582,162 @@ pub fn interactive_send_preview(address: &str, amount: u64, fee: u64) -> io::Res
         }
     }
 }
-/// Resolve only an explicitly named wallet; never inspect its private contents.
-pub fn named_wallet(root: &Path, name: &str) -> io::Result<PathBuf> {
+fn wallet_paths(root: &Path, name: &str) -> io::Result<(PathBuf, PathBuf)> {
     if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') {
         return Err(io::Error::other("wallet names may contain letters, numbers, - and _; use --wallet for a file path"));
     }
-    let personal = root.join("wallets").join(name).join("wallet.json");
-    let existing = root.join(format!("{name}.wallet.json"));
+    Ok((root.join("wallets").join(name).join("wallet.json"), root.join(format!("{name}.wallet.json"))))
+}
+
+/// Resolve only an explicitly named wallet; never inspect its private contents.
+pub fn named_wallet(root: &Path, name: &str) -> io::Result<PathBuf> {
+    let (personal, existing) = wallet_paths(root, name)?;
     match (personal.is_file(), existing.is_file()) {
         (true, false) => Ok(personal),
         (false, true) => Ok(existing),
         (true, true) => Err(io::Error::other("wallet name is ambiguous; select its exact path with --wallet FILE")),
         _ => Err(io::Error::other(format!("wallet '{name}' not found; use --wallet FILE or wallets/{name}/wallet.json"))),
     }
+}
+
+fn create_named_wallet(root: &Path, name: &str, password: &str) -> super::engine::Result<(PathBuf, super::node::wallet::Wallet)> {
+    let (path, legacy) = wallet_paths(root, name)?;
+    if path.try_exists()? || legacy.try_exists()? {
+        return Err("A wallet with that name already exists. Choose Open an existing wallet or use another name.".into());
+    }
+    let wallet = super::node::wallet::Wallet::generate()?;
+    if password.is_empty() {
+        wallet.save_new(&path)?;
+    } else {
+        wallet.save_new_encrypted(&path, password)?;
+    }
+    Ok((path, wallet))
+}
+
+fn wallet_password(terminal: &super::terminal::Terminal, label: &str) -> io::Result<Prompt<zeroize::Zeroizing<String>>> {
+    interactive_line_on(terminal, label, false, true)
+}
+
+pub fn open_wallet(path: &Path) -> super::engine::Result<Option<super::node::wallet::Wallet>> {
+    use super::node::wallet::{PasswordRequired, Wallet, WalletAuthenticationFailed};
+
+    match Wallet::load(path) {
+        Ok(wallet) => Ok(Some(wallet)),
+        Err(error) if error.is::<PasswordRequired>() && interactive_tty() => {
+            let terminal = super::terminal::Terminal::new()?;
+            let title = format!("Unlock wallet\n{}", path.display());
+            let mut label = title.clone();
+            loop {
+                let Prompt::Selected(password) = wallet_password(&terminal, &label)? else { return Ok(None) };
+                terminal.draw_with_panels(&title, Some("Verifying password…"), None)?;
+                match Wallet::load_with_password(path, Some(&password)) {
+                    Ok(wallet) => return Ok(Some(wallet)),
+                    Err(error) if error.is::<WalletAuthenticationFailed>() => label = format!("{title}\n\n{error}. Try again."),
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn show_created_wallet(
+    path: &Path,
+    network: &str,
+    wallet: &super::node::wallet::Wallet,
+    protected: bool,
+) -> super::engine::Result<bool> {
+    let identity = super::node::wallet::public_identity(network, &wallet.player)?;
+    let address = identity["address"].as_str().ok_or("wallet address unavailable")?;
+    let public_key = wallet.player.x_only_public_key().0;
+    let backup = if protected {
+        "Back up this wallet file and keep its password."
+    } else {
+        "Back up this wallet file. It opens without a password."
+    };
+    let body = format!(
+        "Wallet created\n\nNetwork: {network}\nSaved to:\n{}\n\nReceiving address:\n{address}\n\nPlayer public key:\n{public_key}\n\n{backup}\n\nEnter: continue to main menu · Esc: back",
+        path.display()
+    );
+    let terminal = super::terminal::Terminal::new()?;
+    terminal.begin_prompt()?;
+    loop {
+        let width = crossterm::terminal::size().map(|(w, _)| usize::from(w.saturating_sub(1))).unwrap_or(79).max(1);
+        let frame = body
+            .lines()
+            .map(|line| {
+                line.chars()
+                    .collect::<Vec<_>>()
+                    .chunks(width)
+                    .map(|part| part.iter().collect::<String>())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        terminal.draw_with_panels(&frame, None, None)?;
+        match terminal.prompt_key(std::time::Duration::from_millis(100))? {
+            Some(PromptKey::Enter) => return Ok(true),
+            Some(PromptKey::Back | PromptKey::Exit) => return Ok(false),
+            _ => {}
+        }
+    }
+}
+
+pub fn interactive_select_wallet(root: &Path, network: &str) -> super::engine::Result<Option<(PathBuf, super::node::wallet::Wallet)>> {
+    let mut message = String::new();
+    while let Some(choice) = {
+        let terminal = super::terminal::Terminal::new()?;
+        choice_on(
+            &terminal,
+            "Wallet",
+            &format!("Network: {network}\n\n  1  Create a wallet\n  2  Open an existing wallet{message}"),
+            "12",
+            "Esc/q: quit",
+        )?
+    } {
+        let create = choice == '1';
+        let label = if create { "New wallet name (letters, numbers, - or _)" } else { "Name of your existing wallet" };
+        let name = match interactive_line_with_options(label, false, false)? {
+            Prompt::Selected(name) => name,
+            Prompt::Back => continue,
+            Prompt::Exit => return Ok(None),
+        };
+        let selected = (|| -> super::engine::Result<_> {
+            if create {
+                let terminal = super::terminal::Terminal::new()?;
+                let Prompt::Selected(password) =
+                    wallet_password(&terminal, "Choose a wallet password, or leave blank for no password")?
+                else {
+                    return Ok(None);
+                };
+                let protected = !password.is_empty();
+                if protected {
+                    let mut label = "Confirm wallet password";
+                    loop {
+                        let Prompt::Selected(confirmation) = wallet_password(&terminal, label)? else { return Ok(None) };
+                        if password == confirmation {
+                            break;
+                        }
+                        label = "Wallet passwords do not match.\nConfirm wallet password";
+                    }
+                    terminal.draw_with_panels("Create a wallet", Some("Encrypting and saving wallet…"), None)?;
+                }
+                let (path, wallet) = create_named_wallet(root, &name, &password)?;
+                drop(terminal);
+                Ok(show_created_wallet(&path, network, &wallet, protected)?.then_some((path, wallet)))
+            } else {
+                let path = named_wallet(root, &name)?;
+                Ok(open_wallet(&path)?.map(|wallet| (path, wallet)))
+            }
+        })();
+        match selected {
+            Ok(Some(wallet)) => return Ok(Some(wallet)),
+            Ok(None) => message.clear(),
+            Err(error) => message = format!("\n\n{}", setup_notice(&error.to_string())),
+        }
+    }
+    Ok(None)
 }
 pub fn action_key(key: PromptKey) -> Option<Prompt<Action>> {
     match key {
@@ -603,6 +776,7 @@ enum MenuPage {
     Main,
     Wallet,
     Settings,
+    Hints(usize),
 }
 impl MenuPage {
     fn parent(self) -> Self {
@@ -629,7 +803,21 @@ fn navigation_key(page: &mut MenuPage, key: PromptKey) -> Option<Prompt<Action>>
             *page = MenuPage::Settings;
             return None;
         }
+        (MenuPage::Main, PromptKey::Character('6')) => {
+            *page = MenuPage::Hints(0);
+            return None;
+        }
+        (MenuPage::Main, PromptKey::Character('7')) => Action::Logout,
         (MenuPage::Main, key) => return action_key(key),
+        (MenuPage::Hints(index), PromptKey::Previous | PromptKey::Character('p' | 'P')) => {
+            let count = super::network_ui::GAME_HINTS.len();
+            *page = MenuPage::Hints((index + count - 1) % count);
+            return None;
+        }
+        (MenuPage::Hints(index), PromptKey::Next | PromptKey::Character('n' | 'N')) => {
+            *page = MenuPage::Hints((index + 1) % super::network_ui::GAME_HINTS.len());
+            return None;
+        }
         (MenuPage::Wallet, PromptKey::Character('1')) => Action::Send,
         (MenuPage::Wallet, PromptKey::Character('2')) => Action::Queues,
         (MenuPage::Wallet, PromptKey::Character('3')) => Action::Consolidate,
@@ -639,6 +827,7 @@ fn navigation_key(page: &mut MenuPage, key: PromptKey) -> Option<Prompt<Action>>
         (MenuPage::Settings, PromptKey::Character('3')) => Action::ConfigurePlayback,
         (MenuPage::Settings, PromptKey::Character('4')) => Action::ConfigureBroadcast,
         (MenuPage::Settings, PromptKey::Character('5')) => Action::ConfigureReserveTarget,
+        (MenuPage::Settings, PromptKey::Character('6')) => Action::ConfigureMoveBatching,
         _ => return None,
     };
     Some(Prompt::Selected(action))
@@ -647,16 +836,18 @@ fn identity_frame(player: Option<&MenuIdentity>, details: bool) -> String {
     let Some(player) = player else {
         return String::new();
     };
+    let queue_summary = super::node::queue_service::Service::wallet_summary(&player.network, &player.public_key);
+    let queue_balance = queue_summary.map_or(0, |(_, balance)| balance);
     let (total, available) = match player.balance.lock() {
         Ok(state) => {
             let available = super::node::reservations::reserved()
-                .map(|reserved| balance_text(&state, &reserved))
+                .map(|reserved| balance_text(&state, &reserved, 0))
                 .unwrap_or_else(|_| "Unavailable".into());
-            (balance_text(&state, &[]), available)
+            (balance_text(&state, &[], queue_balance), available)
         }
         Err(_) => ("Unavailable".into(), "Unavailable".into()),
     };
-    let queues = super::node::queue_service::Service::wallet_summary(&player.network, &player.public_key)
+    let queues = queue_summary
         .map(|(count, balance)| {
             format!(
                 "Reusable queues: {count} sets · {} KAS\nQueue balances exclude wager funds held in a running game.\n",
@@ -685,7 +876,7 @@ fn identity_frame(player: Option<&MenuIdentity>, details: bool) -> String {
 }
 pub fn menu_frame(player: Option<&MenuIdentity>, settings: GameSettings, _broadcast_nodes: usize) -> String {
     format!(
-        "PONG\n{}\n  1  Host game (RIGHT)\n  2  Join game (LEFT)\n  3  Game settings\n  4  Wallet\n  5  Advanced settings\n  q  Quit\n\nHosting: {}\nStake: {} KAS per player + network fees\n\nNumber: choose · No Enter needed",
+        "PONG\n{}\n  1  Host game (RIGHT)\n  2  Join game (LEFT)\n  3  Game settings\n  4  Wallet\n  5  Advanced settings\n  6  Hints\n  7  Log out\n  q  Quit\n\nHosting: {}\nStake: {} KAS per player + network fees\n\nNumber: choose · No Enter needed",
         identity_frame(player, false),
         settings.summary(),
         settings.stake_kas
@@ -699,13 +890,79 @@ fn navigation_frame(page: MenuPage, player: Option<&MenuIdentity>, settings: Gam
             identity_frame(player, true)
         ),
         MenuPage::Settings => format!(
-            "Advanced settings\nChanges apply immediately.\n\n  1  Game transaction fees ({})\n  2  Invitation auto-accept ({})\n  3  Playback buffering ({} DAA base)\n  4  Transaction broadcast nodes ({broadcast_nodes})\n  5  Queue reserve target\n\nNumber: choose (no Enter) · Esc/q: back",
+            "Advanced settings\nChanges apply immediately.\n\n  1  Game transaction fees ({})\n  2  Invitation auto-accept ({})\n  3  Playback buffering ({} DAA base)\n  4  Transaction broadcast nodes ({broadcast_nodes})\n  5  Queue reserve target\n  6  Move batching ({})\n\nNumber: choose (no Enter) · Esc/q: back",
             super::node::fee_policy::policy().label(),
             auto_accept_label(),
-            super::network_ui::playback_base()
+            super::network_ui::playback_base(),
+            move_batch_label(),
         ),
+        MenuPage::Hints(index) => {
+            let width = crossterm::terminal::size().map(|(w, _)| usize::from(w.saturating_sub(1))).unwrap_or(79);
+            hint_frame(index, width)
+        }
     }
 }
+
+fn hint_frame(index: usize, width: usize) -> String {
+    let hints = super::network_ui::GAME_HINTS;
+    let hint = &hints[index];
+    let mut detail = String::new();
+    let mut column = 0;
+    for word in hint.detail.split_whitespace() {
+        let length = word.chars().count();
+        if column != 0 && column + 1 + length > width {
+            detail.push('\n');
+            column = 0;
+        }
+        if column != 0 {
+            detail.push(' ');
+            column += 1;
+        }
+        detail.push_str(word);
+        column += length;
+    }
+    format!(
+        "HINTS · {} / {}\n\n{} · {}\n\n{detail}\n\nFind it in {}\n\n↑/↓ or P/N: previous/next · Esc/q: back",
+        index + 1,
+        hints.len(),
+        hint.section,
+        hint.title,
+        hint.location,
+    )
+}
+
+fn move_batch_label() -> String {
+    match super::network_ui::move_batch_ms() {
+        0 => "one step per transaction".into(),
+        ms => format!("{ms} ms"),
+    }
+}
+
+fn parse_move_batch_ms(value: &str) -> Option<u64> {
+    value.parse().ok().filter(|&ms| ms <= super::network_ui::MAX_MOVE_BATCH_MS)
+}
+
+pub fn move_batch_configuration() -> io::Result<Prompt<u64>> {
+    let max = super::network_ui::MAX_MOVE_BATCH_MS;
+    let mut hint = String::new();
+    loop {
+        let text = format!(
+            "Move batching ({})\n\nEnter a window from 0 to {max} ms. Default: 250 ms.\nWith a nonzero window, B toggles batching for new steps. At 0 ms, batching stays off.{hint}\n\n",
+            move_batch_label()
+        );
+        match wallet_text(&text)? {
+            Prompt::Selected(value) => {
+                if let Some(ms) = parse_move_batch_ms(&value) {
+                    return Ok(Prompt::Selected(ms));
+                }
+                hint = format!("\nEnter a whole number from 0 to {max}.");
+            }
+            Prompt::Back => return Ok(Prompt::Back),
+            Prompt::Exit => return Ok(Prompt::Exit),
+        }
+    }
+}
+
 fn auto_accept_label() -> String {
     match super::network_ui::auto_accept_seconds() {
         0 => "Off".into(),
@@ -842,8 +1099,11 @@ pub fn interactive_fee_policy() -> io::Result<Prompt<super::node::fee_policy::Fe
         }
     }
 }
+pub const HOST_PREPARING: &str = "HOST · Preparing your queues…\nEsc/q: return to menu.";
+
 pub fn interactive_action(
     error: Option<&str>,
+    mut warning: Option<&str>,
     player: Option<&MenuIdentity>,
     settings: GameSettings,
     broadcast_nodes: usize,
@@ -861,19 +1121,35 @@ pub fn interactive_action(
         terminal.draw_with_panels(
             &frame,
             None,
-            if invalid { Some("Choose one of the listed options.") } else { notice.as_deref() },
+            if invalid { Some("Choose one of the listed options.") } else { warning.or(notice.as_deref()) },
         )?;
-        if let Some(key) = terminal.prompt_key(std::time::Duration::from_millis(100))? {
+        let timeout = std::time::Duration::from_millis(100);
+        let key =
+            if matches!(page, MenuPage::Hints(_)) { terminal.prompt_text_key(timeout)? } else { terminal.prompt_key(timeout)? };
+        if let Some(key) = key {
+            warning = None;
             let previous = page;
             if let Some(choice) = navigation_key(&mut page, key) {
+                match &choice {
+                    Prompt::Selected(Action::Host) => terminal.draw_with_panels(&format!("PONG\n\n{HOST_PREPARING}"), None, None)?,
+                    Prompt::Selected(Action::Logout) => {
+                        let _ =
+                            terminal.draw_with_panels("PONG\n\nLogging out…\nFinishing any pending transaction requests.", None, None);
+                    }
+                    Prompt::Back | Prompt::Exit => {
+                        let _ =
+                            terminal.draw_with_panels("PONG\n\nQuitting…\nFinishing any pending transaction requests.", None, None);
+                    }
+                    _ => {}
+                }
                 return Ok(match choice {
                     Prompt::Selected(action) => Some(action),
                     Prompt::Back | Prompt::Exit => None,
                 });
             }
             invalid = page == previous;
-            if page != previous {
-                terminal.begin_prompt()?;
+            if page != previous && !matches!((previous, page), (MenuPage::Hints(_), MenuPage::Hints(_))) {
+                terminal.begin_menu_page();
             }
         }
     }
@@ -951,32 +1227,54 @@ pub fn interactive_code() -> io::Result<Prompt<String>> {
                 draft.push(ch);
                 error.clear();
             }
-            None => {}
+            Some(PromptKey::Previous | PromptKey::Next) | None => {}
         }
     }
 }
 fn interactive_line(label: &str) -> io::Result<Prompt<String>> {
+    Ok(match interactive_line_with_options(label, true, false)? {
+        Prompt::Selected(value) => Prompt::Selected(value.to_string()),
+        Prompt::Back => Prompt::Back,
+        Prompt::Exit => Prompt::Exit,
+    })
+}
+fn interactive_line_with_options(label: &str, q_cancels: bool, secret: bool) -> io::Result<Prompt<zeroize::Zeroizing<String>>> {
     let terminal = super::terminal::Terminal::new()?;
+    interactive_line_on(&terminal, label, q_cancels, secret)
+}
+fn interactive_line_on(
+    terminal: &super::terminal::Terminal,
+    label: &str,
+    q_cancels: bool,
+    secret: bool,
+) -> io::Result<Prompt<zeroize::Zeroizing<String>>> {
     terminal.begin_prompt()?;
-    let mut draft = String::new();
+    let mut draft = zeroize::Zeroizing::new(String::new());
     let prefix = if label.starts_with("GAME CODE") { "CODE: " } else { "" };
     loop {
-        terminal.draw_with_panels(&format!("{label}\n{prefix}{draft}▏\n\nEnter: continue · Esc: back"), None, None)?;
+        let mask;
+        let visible = if secret {
+            mask = "*".repeat(draft.chars().count());
+            mask.as_str()
+        } else {
+            draft.as_str()
+        };
+        terminal.draw_with_panels(&format!("{label}\n{prefix}{visible}▏\n\nEnter: continue · Esc: back"), None, None)?;
         match terminal.prompt_text_key(std::time::Duration::from_millis(100))? {
             Some(PromptKey::Back) => return Ok(Prompt::Back),
             Some(PromptKey::Exit) => return Ok(Prompt::Exit),
             Some(PromptKey::Enter) => {
-                return Ok(if draft.trim().eq_ignore_ascii_case("q") {
+                return Ok(if q_cancels && draft.trim().eq_ignore_ascii_case("q") {
                     Prompt::Back
                 } else {
-                    Prompt::Selected(draft.trim().to_string())
+                    if secret { Prompt::Selected(draft) } else { Prompt::Selected(zeroize::Zeroizing::new(draft.trim().to_string())) }
                 });
             }
             Some(PromptKey::Backspace) => {
                 draft.pop();
             }
             Some(PromptKey::Character(ch)) => draft.push(ch),
-            None => {}
+            Some(PromptKey::Previous | PromptKey::Next) | None => {}
         }
     }
 }
@@ -997,9 +1295,13 @@ pub fn queue_choice(title: &str, body: &str, keys: &str) -> io::Result<Option<ch
     queue_choice_on(&terminal, title, body, keys)
 }
 pub fn queue_choice_on(terminal: &super::terminal::Terminal, title: &str, body: &str, keys: &str) -> io::Result<Option<char>> {
+    choice_on(terminal, title, body, keys, "Esc/q: back")
+}
+
+fn choice_on(terminal: &super::terminal::Terminal, title: &str, body: &str, keys: &str, footer: &str) -> io::Result<Option<char>> {
     terminal.begin_prompt()?;
     loop {
-        terminal.draw_with_panels(&format!("{title}\n\n{body}\n\nEsc/q: back"), None, None)?;
+        terminal.draw_with_panels(&format!("{title}\n\n{body}\n\n{footer}"), None, None)?;
         match terminal.prompt_key(std::time::Duration::from_millis(100))? {
             Some(PromptKey::Back | PromptKey::Exit | PromptKey::Character('q' | 'Q')) => return Ok(None),
             Some(PromptKey::Character(c)) if keys.contains(c.to_ascii_lowercase()) => return Ok(Some(c.to_ascii_lowercase())),
@@ -1034,19 +1336,98 @@ pub fn operation_review_on(terminal: &super::terminal::Terminal, title: &str, bo
             None,
             None,
         )?;
-        match terminal.prompt_key(std::time::Duration::from_millis(50))? {
-            Some(PromptKey::Back | PromptKey::Exit | PromptKey::Character('q' | 'Q')) => return Ok(false),
-            Some(PromptKey::Enter) => return Ok(true),
-            _ => {}
-        }
-        if remaining == Some(0) {
-            return Ok(true);
-        }
+        let approved = match terminal.prompt_key(std::time::Duration::from_millis(50))? {
+            Some(PromptKey::Back | PromptKey::Exit | PromptKey::Character('q' | 'Q')) => false,
+            Some(PromptKey::Enter) => true,
+            _ if remaining == Some(0) => true,
+            _ => continue,
+        };
+        let status = if approved { "Approved. Preparing submission…" } else { "Cancelled. Returning…" };
+        terminal.draw_with_panels(&format!("{title}\n\n{status}"), None, None)?;
+        return Ok(approved);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hints_browse_the_full_catalog_and_return_to_the_menu() {
+        use super::*;
+        let mut page = MenuPage::Main;
+        assert_eq!(navigation_key(&mut page, PromptKey::Character('6')), None);
+        for (index, hint) in super::super::network_ui::GAME_HINTS.iter().enumerate() {
+            assert_eq!(page, MenuPage::Hints(index));
+            assert!(navigation_frame(page, None, GameSettings::default(), 1).contains(hint.title));
+            let frame = hint_frame(index, 58);
+            assert!(frame.contains(hint.location));
+            let screen = crate::terminal::ScreenFrame::compose(&frame, None, None, (59, 20));
+            assert_eq!(screen.rows[0].style, crate::terminal::RowStyle::HintHeader);
+            let section_style = match hint.section {
+                "WALLET" => crate::terminal::RowStyle::Tip,
+                "ADVANCED" => crate::terminal::RowStyle::PublicKey,
+                _ => crate::terminal::RowStyle::Heading,
+            };
+            assert_eq!(screen.rows[2].style, section_style);
+            assert_eq!(navigation_key(&mut page, PromptKey::Next), None);
+        }
+        assert_eq!(page, MenuPage::Hints(0));
+        navigation_key(&mut page, PromptKey::Previous);
+        assert_eq!(page, MenuPage::Hints(super::super::network_ui::GAME_HINTS.len() - 1));
+        navigation_key(&mut page, PromptKey::Back);
+        assert_eq!(page, MenuPage::Main);
+    }
+
+    #[test]
+    fn batching_menu_accepts_milliseconds_and_zero_for_single_steps() {
+        use super::*;
+        let mut page = MenuPage::Settings;
+        assert_eq!(navigation_key(&mut page, PromptKey::Character('6')), Some(Prompt::Selected(Action::ConfigureMoveBatching)));
+        assert_eq!(parse_move_batch_ms("0"), Some(0));
+        assert_eq!(parse_move_batch_ms("125"), Some(125));
+        assert_eq!(parse_move_batch_ms("1000"), Some(1000));
+        for invalid in ["-1", "1001", "1.5", ""] {
+            assert_eq!(parse_move_batch_ms(invalid), None);
+        }
+    }
+
+    #[test]
+    fn blank_wallet_password_creates_a_wallet_that_opens_without_one() {
+        use super::*;
+        let directory = tempfile::tempdir().unwrap();
+        let (path, created) = create_named_wallet(directory.path(), "no-password", "").unwrap();
+        let reopened = open_wallet(&path).unwrap().unwrap();
+        assert_eq!(created.player.x_only_public_key(), reopened.player.x_only_public_key());
+    }
+
+    #[test]
+    fn wallet_creation_uses_the_named_path_and_protects_existing_wallets() {
+        use super::*;
+        use crate::node::wallet::{Wallet, WalletAuthenticationFailed};
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let password = "a memorable test password";
+        let (path, wallet) = create_named_wallet(root, "player-1", password).unwrap();
+        assert_eq!(path, root.join("wallets/player-1/wallet.json"));
+        let player = wallet.player.x_only_public_key().0;
+        assert!(Wallet::load(&path).err().unwrap().is::<crate::node::wallet::PasswordRequired>());
+        assert!(create_named_wallet(root, "player-1", password).is_err());
+        assert_eq!(
+            Wallet::load_with_password(&named_wallet(root, "player-1").unwrap(), Some(password)).unwrap().player.x_only_public_key().0,
+            player
+        );
+        assert!(Wallet::load_with_password(&path, Some("wrong password")).err().unwrap().is::<WalletAuthenticationFailed>());
+        let mut encrypted: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(encrypted.get("player_key").is_none());
+        let byte = encrypted["ciphertext"][0].as_u64().unwrap();
+        encrypted["ciphertext"][0] = (byte ^ 1).into();
+        std::fs::write(&path, serde_json::to_vec(&encrypted).unwrap()).unwrap();
+        assert!(Wallet::load_with_password(&path, Some(password)).err().unwrap().is::<WalletAuthenticationFailed>());
+        std::fs::write(root.join("legacy.wallet.json"), "existing wallet").unwrap();
+        assert!(create_named_wallet(root, "legacy", password).is_err());
+        assert!(create_named_wallet(root, "../outside", password).is_err());
+    }
+
     use super::{GameSettings, GameSpeed};
 
     #[test]
@@ -1099,12 +1480,15 @@ mod tests {
         assert_eq!(page, MenuPage::Settings);
         navigation_key(&mut page, PromptKey::Back);
         assert_eq!(page, MenuPage::Main);
+        assert_eq!(navigation_key(&mut page, PromptKey::Character('7')), Some(Prompt::Selected(Action::Logout)));
+        assert!(navigation_frame(page, None, GameSettings::default(), 1).contains("  7  Log out\n  q  Quit"));
+        assert!(!navigation_frame(MenuPage::Wallet, None, GameSettings::default(), 1).contains("Log out"));
     }
 
     #[test]
     fn settings_default_auto_scores_and_explicit_terms() {
         let defaults = GameSettings::default();
-        assert_eq!(defaults, GameSettings { speed: GameSpeed::Fast, ball_count: 3, goal_limit: 0, stake_kas: 5 });
+        assert_eq!(defaults, GameSettings { speed: GameSpeed::Fast, ball_count: 3, goal_limit: 0, stake_kas: 5, big_scores: true });
         for (balls, goals) in [(1, 3), (2, 5), (3, 6), (4, 7), (5, 8), (6, 9), (7, 10), (8, 11)] {
             let mut settings = GameSettings { ball_count: balls, ..defaults };
             assert!(settings.validate().is_ok());
@@ -1136,7 +1520,10 @@ mod tests {
         // Super Fast, 3 balls, explicit 9 goals, then 2 balls and back.
         let mut input = std::io::Cursor::new(b"1\n1\n2\n3\n3\n9\n2\n2\nq\n");
         assert_eq!(configure(&mut input, &mut output, &mut settings).unwrap(), Prompt::Back);
-        assert_eq!(settings, GameSettings { speed: GameSpeed::SuperFast, ball_count: 2, goal_limit: 9, stake_kas: 5 });
+        assert_eq!(
+            settings,
+            GameSettings { speed: GameSpeed::SuperFast, ball_count: 2, goal_limit: 9, stake_kas: 5, big_scores: true }
+        );
         assert_eq!(settings.win_score(), 9);
         let output = String::from_utf8(output).unwrap();
         assert!(output.contains("First to 6 goals · Auto"));
@@ -1146,6 +1533,23 @@ mod tests {
         assert_eq!(configure(&mut input, &mut Vec::new(), &mut settings).unwrap(), Prompt::Back);
         assert_eq!(settings.win_score(), 5);
         assert_eq!(settings.goal_limit, 0);
+    }
+
+    #[test]
+    fn big_scores_toggle_is_local_to_the_display() {
+        use super::*;
+        let mut settings = GameSettings::default();
+        let rules = settings.terms();
+        let mut output = Vec::new();
+        configure(&mut io::Cursor::new("5\nq\n"), &mut output, &mut settings).unwrap();
+        assert!(!settings.big_scores);
+        assert!(String::from_utf8(output).unwrap().contains("5  Big scores (Off)"));
+        assert_eq!(settings.terms(), rules);
+
+        let mut page = ConfigurePage::Overview;
+        assert_eq!(configure_key(&mut settings, &mut page, PromptKey::Character('5')), None);
+        assert!(settings.big_scores);
+        assert_eq!(page, ConfigurePage::Overview);
     }
 
     #[test]
@@ -1252,6 +1656,7 @@ mod tests {
         }
         assert!(configure_frame(settings, ConfigurePage::Goals).contains("  0  Auto"));
         assert!(configure_frame(settings, ConfigurePage::Speed).contains("  0  Manual configure"));
+        assert!(configure_frame(settings, ConfigurePage::ManualSpeed).contains("Presets range from 5 to 8 DAA per ball step."));
         for balls in 1..=8 {
             let frame = configure_frame(GameSettings { ball_count: balls, ..settings }, ConfigurePage::Balls);
             for listed in 1..=6 {
@@ -1421,7 +1826,7 @@ mod tests {
         assert!(main.contains("1  Host") && main.contains("2  Join"));
     }
     #[test]
-    fn balance_subtracts_only_reserved_coins_and_keeps_fractional_kas() {
+    fn total_balance_includes_reusable_queues_and_available_excludes_reservations() {
         use kaspa_consensus_core::{
             Hash,
             tx::{TransactionOutpoint, UtxoEntry},
@@ -1433,9 +1838,9 @@ mod tests {
         let first = coin(1, 200_000_000);
         let second = coin(2, 125_000_001);
         let coins = super::Balance::Coins(vec![first.clone(), second]);
-        assert_eq!(super::balance_text(&coins, &[]), "3.25000001 KAS");
-        assert_eq!(super::balance_text(&coins, &[first.outpoint]), "1.25000001 KAS");
-        assert_eq!(super::balance_text(&super::Balance::Unavailable, &[]), "Unavailable");
+        assert_eq!(super::balance_text(&coins, &[], 400_000_000), "7.25000001 KAS");
+        assert_eq!(super::balance_text(&coins, &[first.outpoint], 0), "1.25000001 KAS");
+        assert_eq!(super::balance_text(&super::Balance::Unavailable, &[], 400_000_000), "Unavailable");
     }
     #[test]
     fn fee_menu_selects_policy_and_allows_cancellation() {

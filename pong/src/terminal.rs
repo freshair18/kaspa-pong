@@ -8,7 +8,6 @@ use crossterm::{
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use std::{
-    cell::RefCell,
     io::{self, BufWriter, IsTerminal, Read, Write},
     sync::{
         Mutex,
@@ -19,9 +18,45 @@ use std::{
 
 pub struct Terminal {
     raw: bool,
-    screen: bool,
+    screen: Option<AlternateScreen>,
     piped: Option<Receiver<char>>,
-    previous_frame: RefCell<Option<ScreenFrame>>,
+}
+
+struct ScreenState {
+    users: usize,
+    previous_frame: Option<ScreenFrame>,
+}
+
+static SCREEN: Mutex<ScreenState> = Mutex::new(ScreenState { users: 0, previous_frame: None });
+
+/// Keeps the application on the alternate screen across UI handoffs.
+pub struct AlternateScreen(());
+
+impl AlternateScreen {
+    pub fn enter() -> io::Result<Self> {
+        let mut screen = SCREEN.lock().unwrap_or_else(|error| error.into_inner());
+        if screen.users == 0 {
+            let mut output = io::stdout().lock();
+            if let Err(error) = execute!(output, EnterAlternateScreen, Hide, Clear(ClearType::All)) {
+                let _ = execute!(output, Show, LeaveAlternateScreen);
+                return Err(error);
+            }
+        }
+        screen.users += 1;
+        screen.previous_frame = None;
+        Ok(Self(()))
+    }
+}
+
+impl Drop for AlternateScreen {
+    fn drop(&mut self) {
+        let mut screen = SCREEN.lock().unwrap_or_else(|error| error.into_inner());
+        screen.users -= 1;
+        if screen.users == 0 {
+            screen.previous_frame = None;
+            let _ = execute!(io::stdout(), ResetColor, SetAttribute(Attribute::Reset), Show, LeaveAlternateScreen);
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -29,6 +64,8 @@ pub enum PromptKey {
     Character(char),
     Enter,
     Backspace,
+    Previous,
+    Next,
     Back,
     Exit,
 }
@@ -39,6 +76,8 @@ pub enum GameplayCommand {
     Down,
     DismissNotice,
     ToggleSound,
+    ToggleMoveBatching,
+    ToggleBigScores,
     Exit,
 }
 
@@ -62,6 +101,8 @@ pub fn gameplay_line(line: &str) -> Option<GameplayCommand> {
         "s" | "S" | "down" => Some(GameplayCommand::Down),
         "r" | "R" => Some(GameplayCommand::DismissNotice),
         "m" | "M" => Some(GameplayCommand::ToggleSound),
+        "b" | "B" => Some(GameplayCommand::ToggleMoveBatching),
+        "g" | "G" => Some(GameplayCommand::ToggleBigScores),
         "\u{1b}" => Some(GameplayCommand::Exit),
         _ => None,
     }
@@ -74,6 +115,8 @@ fn prompt_key(key: KeyEvent) -> Option<PromptKey> {
         KeyCode::Char('d' | 'z') if key.modifiers.contains(KeyModifiers::CONTROL) => PromptKey::Exit,
         KeyCode::Enter => PromptKey::Enter,
         KeyCode::Backspace => PromptKey::Backspace,
+        KeyCode::Up | KeyCode::Left | KeyCode::PageUp => PromptKey::Previous,
+        KeyCode::Down | KeyCode::Right | KeyCode::PageDown => PromptKey::Next,
         KeyCode::Char(ch) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => PromptKey::Character(ch),
         _ => return None,
     })
@@ -138,6 +181,12 @@ impl PromptKeyFilter {
         prompt_key(key)
     }
     pub fn gameplay(&mut self, key: KeyEvent, now: Instant) -> Option<GameplayCommand> {
+        self.gameplay_with_repeat(key, now).map(|(command, _)| command)
+    }
+
+    /// Windows reports held key-downs as Press. Use the held state as
+    /// well as the event kind so unbatched play can reject both forms.
+    pub fn gameplay_with_repeat(&mut self, key: KeyEvent, now: Instant) -> Option<(GameplayCommand, bool)> {
         let fresh = self.observe(key, now);
         let code = match key.code {
             KeyCode::Char(ch) => KeyCode::Char(ch.to_ascii_lowercase()),
@@ -150,10 +199,12 @@ impl PromptKeyFilter {
         if command == GameplayCommand::Exit && self.releases && !fresh {
             return None;
         }
-        if command == GameplayCommand::ToggleSound && (key.kind == KeyEventKind::Repeat || (self.releases && !fresh)) {
+        if matches!(command, GameplayCommand::ToggleSound | GameplayCommand::ToggleMoveBatching | GameplayCommand::ToggleBigScores)
+            && (key.kind == KeyEventKind::Repeat || (self.releases && !fresh))
+        {
             return None;
         }
-        Some(command)
+        Some((command, key.kind == KeyEventKind::Repeat || !fresh))
     }
 }
 static PROMPT_KEYS: Mutex<PromptKeyFilter> = Mutex::new(PromptKeyFilter::new(cfg!(windows)));
@@ -169,6 +220,8 @@ pub enum RowStyle {
     Address,
     PublicKey,
     Warning,
+    HintHeader,
+    Tip,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub struct ScreenRow {
@@ -220,6 +273,20 @@ impl ScreenFrame {
                 style
             } else if code_block {
                 RowStyle::GameCode
+            } else if text.starts_with("HINTS · ") {
+                RowStyle::HintHeader
+            } else if text.starts_with("BATCH OFF") || text.starts_with("BATCH ON · ") {
+                RowStyle::Heading
+            } else if text.starts_with("Tip · ") {
+                RowStyle::Tip
+            } else if text.starts_with("Find it in ") || text.starts_with("↑/↓ or P/N") {
+                RowStyle::Activity
+            } else if text.starts_with("WALLET · ") {
+                RowStyle::Tip
+            } else if text.starts_with("ADVANCED · ") {
+                RowStyle::PublicKey
+            } else if text.starts_with("MATCH · ") {
+                RowStyle::Heading
             } else if text.starts_with(">>> ") {
                 RowStyle::Action
             } else if [
@@ -291,7 +358,9 @@ pub fn panel_body(frame: &str, height: usize) -> Vec<&str> {
     let court = frame.lines().nth(3).is_some_and(|line| {
         line.starts_with('+') && line.ends_with('+') && line.len() >= 34 && line[1..line.len() - 1].bytes().all(|b| b == b'-')
     }) && frame.lines().count() >= 24;
-    let fee_header = ["Total fees paid:", "Known fees paid:", "Game fees:"].iter().any(|label| frame.starts_with(label));
+    let fee_header = ["Total fees paid:", "Known fees paid:", "Game fees:", "BATCH ON · ", "BATCH OFF"]
+        .iter()
+        .any(|label| frame.starts_with(label));
     frame
         .lines()
         .enumerate()
@@ -313,7 +382,7 @@ impl Terminal {
     /// Drain input queued before this prompt. Preserve held/released state so
     /// holding Join cannot choose an invitation on the following screen.
     pub fn begin_prompt(&self) -> io::Result<()> {
-        if !self.raw || !self.screen {
+        if !self.raw || !self.is_screen() {
             return Err(io::Error::other("interactive prompts require terminal stdin and stdout"));
         }
         let mut keys = PROMPT_KEYS.lock().unwrap_or_else(|error| error.into_inner());
@@ -325,6 +394,12 @@ impl Terminal {
         keys.begin_screen();
         Ok(())
     }
+    /// Switching pages in one menu blocks held keys but leaves freshly
+    /// queued presses available to the new page.
+    pub(crate) fn begin_menu_page(&self) {
+        PROMPT_KEYS.lock().unwrap_or_else(|error| error.into_inner()).begin_screen();
+    }
+
     pub fn prompt_key(&self, timeout: Duration) -> io::Result<Option<PromptKey>> {
         self.read_prompt_key(timeout, false)
     }
@@ -364,7 +439,7 @@ impl Terminal {
         Ok(None)
     }
     pub fn new() -> io::Result<Self> {
-        let mut result = Self { raw: false, screen: false, piped: None, previous_frame: RefCell::new(None) };
+        let mut result = Self { raw: false, screen: None, piped: None };
         if io::stdin().is_terminal() {
             terminal::enable_raw_mode()?;
             result.raw = true;
@@ -388,8 +463,7 @@ impl Terminal {
             result.piped = Some(receive);
         }
         if io::stdout().is_terminal() {
-            result.screen = true;
-            execute!(io::stdout(), EnterAlternateScreen, Hide, Clear(ClearType::All))?;
+            result.screen = Some(AlternateScreen::enter()?);
         }
         Ok(result)
     }
@@ -420,14 +494,15 @@ impl Terminal {
         }
         Ok(commands)
     }
-    pub fn gameplay_commands(&self) -> io::Result<Vec<GameplayCommand>> {
+    pub(crate) fn gameplay_inputs(&self) -> io::Result<Vec<(GameplayCommand, bool)>> {
         let mut commands = Vec::new();
         if let Some(receive) = &self.piped {
-            commands.extend(receive.try_iter().filter_map(|ch| gameplay_line(&ch.to_string())));
+            commands.extend(receive.try_iter().filter_map(|ch| gameplay_line(&ch.to_string()).map(|command| (command, false))));
         } else {
             while event::poll(Duration::ZERO)? {
                 if let Event::Key(key) = event::read()?
-                    && let Some(command) = PROMPT_KEYS.lock().unwrap_or_else(|error| error.into_inner()).gameplay(key, Instant::now())
+                    && let Some(command) =
+                        PROMPT_KEYS.lock().unwrap_or_else(|error| error.into_inner()).gameplay_with_repeat(key, Instant::now())
                 {
                     commands.push(command);
                 }
@@ -436,9 +511,10 @@ impl Terminal {
         Ok(commands)
     }
     pub fn draw_with_panels(&self, frame: &str, activity: Option<&str>, notice: Option<&str>) -> io::Result<()> {
-        if self.screen {
+        if self.is_screen() {
             let next = ScreenFrame::compose(frame, activity, notice, terminal::size().unwrap_or((80, 25)));
-            let mut previous = self.previous_frame.borrow_mut();
+            let mut screen = SCREEN.lock().unwrap_or_else(|error| error.into_inner());
+            let previous = &mut screen.previous_frame;
             let changed = next.changed_rows(previous.as_ref());
             if changed.is_empty() {
                 return Ok(());
@@ -474,8 +550,16 @@ impl Terminal {
                     RowStyle::PublicKey => {
                         queue!(output, SetForegroundColor(Color::Magenta), SetAttribute(Attribute::Bold))?;
                     }
-                    RowStyle::Warning => {
+                    RowStyle::Warning | RowStyle::Tip => {
                         queue!(output, SetForegroundColor(Color::Yellow), SetAttribute(Attribute::Bold))?;
+                    }
+                    RowStyle::HintHeader => {
+                        queue!(
+                            output,
+                            SetBackgroundColor(Color::DarkBlue),
+                            SetForegroundColor(Color::White),
+                            SetAttribute(Attribute::Bold)
+                        )?;
                     }
                     RowStyle::GameCode => {
                         queue!(output, SetForegroundColor(Color::Magenta), SetAttribute(Attribute::Bold))?;
@@ -511,7 +595,7 @@ impl Terminal {
         Ok(())
     }
     pub fn is_screen(&self) -> bool {
-        self.screen
+        self.screen.is_some()
     }
 }
 fn control(ch: char) -> Option<String> {
@@ -526,9 +610,7 @@ fn control(ch: char) -> Option<String> {
 }
 impl Drop for Terminal {
     fn drop(&mut self) {
-        if self.screen {
-            let _ = execute!(io::stdout(), ResetColor, SetAttribute(Attribute::Reset), Show, LeaveAlternateScreen);
-        }
+        drop(self.screen.take());
         if self.raw {
             let _ = terminal::disable_raw_mode();
         }

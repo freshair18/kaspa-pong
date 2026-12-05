@@ -12,12 +12,16 @@ use node::{
     queue_codes::{Descriptor, HostCode, Reservation},
     queue_service::{GameAction, Quote, Service, View},
     queue_tracker::QueueStage,
+    wallet::Wallet,
 };
 use std::{
     collections::VecDeque,
     io::IsTerminal,
     path::Path,
-    sync::atomic::Ordering,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -26,7 +30,7 @@ mod consolidation;
 fn interactive(json: bool) -> bool {
     !json && std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
-fn service(c: &Config, wallet: Option<&Path>, connection: &node::rpc::startup::Connection) -> Result<Service> {
+fn service(c: &Config, wallet: Option<&Wallet>, connection: &node::rpc::startup::Connection) -> Result<Service> {
     let (player, _) = keys(wallet)?;
     Service::open(c, player, connection.clone())
 }
@@ -262,31 +266,33 @@ enum Next {
 }
 pub async fn host(
     c: &Config,
-    wallet: Option<&Path>,
+    wallet: Option<&Wallet>,
     json: bool,
     connection: &node::rpc::startup::Connection,
-    settings: menu::GameSettings,
+    settings: &mut menu::GameSettings,
     started: Instant,
 ) -> Result<()> {
-    matches(service(c, wallet, connection)?, json, Next::Host { settings, offer: None, expected: None }, started).await
+    let next = Next::Host { settings: *settings, offer: None, expected: None };
+    matches(service(c, wallet, connection)?, json, next, started, &mut settings.big_scores).await
 }
 pub async fn join(
     c: &Config,
-    wallet: Option<&Path>,
+    wallet: Option<&Wallet>,
     code: &str,
     json: bool,
     connection: &node::rpc::startup::Connection,
     started: Instant,
+    big_scores: &mut bool,
 ) -> Result<()> {
-    matches(service(c, wallet, connection)?, json, Next::Join { code: code.into(), expected: None }, started).await
+    matches(service(c, wallet, connection)?, json, Next::Join { code: code.into(), expected: None }, started, big_scores).await
 }
-async fn matches(service: Service, json: bool, mut next: Next, mut started: Instant) -> Result<()> {
+async fn matches(service: Service, json: bool, mut next: Next, mut started: Instant, big_scores: &mut bool) -> Result<()> {
     let enabled = interactive(json);
     loop {
         let id = match next {
             Next::Host { settings, offer, expected } => {
-                let code = if let Some(code) = offer {
-                    code
+                let (code, ui) = if let Some(code) = offer {
+                    (code, network_ui::Setup::queue_check(enabled)?)
                 } else {
                     let Some((set, source)) = choose_set(&service, u64::from(settings.stake_kas) * 100_000_000, enabled).await? else {
                         return Ok(());
@@ -294,21 +300,27 @@ async fn matches(service: Service, json: bool, mut next: Next, mut started: Inst
                     log_queue_set_ready("host", source, started);
                     let tag = node::invitations::new_rendezvous_tag(settings.terms())?;
                     let code = HostCode::new(&service.config().network, tag, &set)?;
-                    let saved = code.clone();
+                    let ui = network_ui::Setup::queue_check(enabled)?;
+                    ui.set_status(menu::HOST_PREPARING);
+                    let Some(checkpoint) = ui.read(service.host_offer_checkpoint()).await else {
+                        return Ok(());
+                    };
+                    if ui.cancelled() {
+                        return Ok(());
+                    }
                     let peer = expected.as_ref().map(|e| e.guest.clone());
-                    service.reserve_host_offer(saved, peer).await?;
-                    code
+                    // Once saving starts, finish it so Escape can abandon any saved offer.
+                    service.reserve_host_offer(code.clone(), peer, checkpoint?).await?;
+                    (code, ui)
                 };
                 let text = code.text()?;
                 let terms = code.terms()?;
-                let ui = network_ui::Setup::new(enabled)?;
                 ui.set_status(&format!("HOST · You play RIGHT\n{}\n\nShare this complete game code:\nCODE: {text}\n\nYour queues are ready. Waiting for the guest to reserve their wager.\nEsc/q: return to menu.",terms.summary()));
                 if !enabled {
                     eprintln!("{}\nCODE: {text}", terms.summary());
                 }
                 let found = loop {
-                    let candidate = service.snapshot().sessions.iter().rev().find(|s| s.code == code).map(|s| s.id);
-                    if let Some(id) = candidate {
+                    if let Some(id) = service.host_session(&code) {
                         break Some(id);
                     }
                     if ui.read(tokio::time::sleep(Duration::from_millis(100))).await.is_none() {
@@ -358,7 +370,10 @@ async fn matches(service: Service, json: bool, mut next: Next, mut started: Inst
                 }
             }
         };
-        let Some((request, session, new_offer)) = play(&service, id, json).await? else { return Ok(()) };
+        let score_preference = Arc::new(AtomicBool::new(*big_scores));
+        let result = play(&service, id, json, score_preference.clone()).await;
+        *big_scores = score_preference.load(Ordering::Relaxed);
+        let Some((request, session, new_offer)) = result? else { return Ok(()) };
         started = Instant::now();
         let expected = Expected::from_session(&session)?;
         next = match request {
@@ -368,6 +383,7 @@ async fn matches(service: Service, json: bool, mut next: Next, mut started: Inst
                     ball_count: expected.terms.ball_count,
                     goal_limit: expected.terms.win_score,
                     stake_kas: expected.terms.stake_kas,
+                    big_scores: *big_scores,
                 },
                 offer: new_offer,
                 expected: Some(expected),
@@ -488,7 +504,8 @@ struct ContactWait {
 }
 impl ContactWait {
     fn warning_due(self, daa: u64) -> bool {
-        daa >= self.deadline.saturating_add(CONTACT_WARNING_AFTER_DAA)
+        let response_start = self.expiry.saturating_sub(reusable::RESPONSE_TIMEOUT_DAA);
+        daa >= response_start.saturating_add(CONTACT_WARNING_AFTER_DAA)
     }
 
     fn status(self, side: usize, daa: u64, ready: bool, stale: bool, timeout_acknowledged: bool) -> Option<String> {
@@ -520,12 +537,17 @@ impl ContactWait {
     }
 }
 
-async fn play(service: &Service, id: Hash, json: bool) -> Result<Option<(network_ui::RematchRequest, Session, Option<HostCode>)>> {
+async fn play(
+    service: &Service,
+    id: Hash,
+    json: bool,
+    big_scores: Arc<AtomicBool>,
+) -> Result<Option<(network_ui::RematchRequest, Session, Option<HostCode>)>> {
     service.select(id).await?;
     let initial = service.snapshot().current.ok_or("game journal not loaded")?;
     let player_key = pubkey(&service.player());
     let side = initial.side(&player_key);
-    let ui = network_ui::Frontend::new(interactive(json), true, side as i64, &service.config().network)?;
+    let ui = network_ui::Frontend::new(interactive(json), true, side as i64, &service.config().network, big_scores)?;
     let mut queued = VecDeque::new();
     let mut work: Option<Work> = None;
     let mut authorization: Option<AuthorizationWork> = None;
@@ -745,6 +767,10 @@ async fn play(service: &Service, id: Hash, json: bool) -> Result<Option<(network
                                 quote.transaction.id(),
                                 serde_json::json!({
                                     "action": w.action.label(),
+                                    "lane": match w.action {
+                                        GameAction::Move { lane, .. } | GameAction::RepairMove { lane, .. } => Some(lane),
+                                        _ => None,
+                                    },
                                     "batch_size": w.batch.len(),
                                     "batch_accumulation_ms": w.batch.first().map(|m| w.ready_since.saturating_duration_since(m.pressed).as_secs_f64() * 1000.0),
                                     "scheduler_wait_ms": w.started.saturating_duration_since(w.ready_since).as_secs_f64() * 1000.0,
@@ -803,7 +829,9 @@ async fn play(service: &Service, id: Hash, json: bool) -> Result<Option<(network
                 Some(QueueStage::Live(m)) => {
                     let movement = view.movement.as_ref().unwrap_or(m);
                     movement.sets[side].lanes.iter().any(|lane| {
-                        lane.state.queue.count < MAX_EVENTS && !view.pending.iter().any(|p| p.inputs.contains(&lane.outpoint))
+                        lane.state.queue.count < MAX_EVENTS
+                            && !view.gameplay_input_disputed(lane.outpoint)
+                            && !view.pending.iter().any(|p| p.inputs.contains(&lane.outpoint))
                     })
                 }
                 _ => false,
@@ -983,31 +1011,32 @@ async fn play(service: &Service, id: Hash, json: bool) -> Result<Option<(network
             result = async { (&mut authorization.as_mut().unwrap().task).await }, if authorization.is_some() => {
                 authorization.as_mut().unwrap().completed = Some(result.map_err(|e| e.to_string())?);
             }
+            _ = ui.navigation_requested() => {}
             _ = tokio::time::sleep(Duration::from_millis(50)) => {}
         }
     }
     if let Some(w) = work {
         w.task.abort();
     }
-    service.edit(move |b| b.request_cancel(id)).await?;
-    if let Some(code) = rematch_offer {
-        service
-            .edit(move |b| {
+    service
+        .edit(move |b| {
+            b.request_cancel(id)?;
+            if let Some(code) = rematch_offer {
                 b.abandon_offer(code.tag);
-                Ok(())
-            })
-            .await?;
-    }
+            }
+            Ok(())
+        })
+        .await?;
     Ok(None)
 }
 
 pub fn configure_reserve_target(
     c: &Config,
     config_path: &Path,
-    keyfile: Option<&Path>,
+    wallet: Option<&Wallet>,
     connection: &node::rpc::startup::Connection,
 ) -> Result<()> {
-    let service = service(c, keyfile, connection)?;
+    let service = service(c, wallet, connection)?;
     let mut notice = String::new();
     loop {
         let prompt = format!(
@@ -1028,11 +1057,11 @@ pub fn configure_reserve_target(
 
 pub async fn wallet(
     c: &Config,
-    keyfile: Option<&Path>,
+    wallet: Option<&Wallet>,
     connection: &node::rpc::startup::Connection,
     settings: menu::GameSettings,
 ) -> Result<()> {
-    let service = service(c, keyfile, connection)?;
+    let service = service(c, wallet, connection)?;
     const PAGE_SIZE: usize = 9;
     let mut page = 0;
     loop {
@@ -1191,7 +1220,7 @@ pub async fn wallet(
         let _ = wait_tx(&service, id, interactive(false), "Queue change submitted.").await?;
     }
 }
-pub async fn consolidate(c: &Config, wallet: Option<&Path>, connection: &node::rpc::startup::Connection) -> Result<()> {
+pub async fn consolidate(c: &Config, wallet: Option<&Wallet>, connection: &node::rpc::startup::Connection) -> Result<()> {
     use kaspa_pong::terminal::{PromptKey, Terminal};
 
     const TITLE: &str = "CONSOLIDATE WALLET";
@@ -1351,7 +1380,7 @@ pub async fn consolidate(c: &Config, wallet: Option<&Path>, connection: &node::r
     )
 }
 
-pub async fn resume(c: &Config, wallet: Option<&Path>, connection: &node::rpc::startup::Connection, _json: bool) -> Result<()> {
+pub async fn resume(c: &Config, wallet: Option<&Wallet>, connection: &node::rpc::startup::Connection, _json: bool) -> Result<()> {
     let service = service(c, wallet, connection)?;
     let view = service.snapshot();
     let sessions = view.sessions.iter().rev().filter(|s| !s.finished).collect::<Vec<_>>();
@@ -1442,6 +1471,31 @@ mod tests {
         assert_eq!(contact.status(0, 210, true, false, false).as_deref(), Some("Claiming opponent timeout…"));
         assert_eq!(contact.status(0, 210, true, false, true).as_deref(), Some("Timeout sent · Waiting for chain acceptance"));
     }
+    #[test]
+    fn contact_wait_gives_a_fresh_warning_window_after_late_or_retimed_proofs() {
+        let first = ContactWait { receiver: 1, deadline: 100, expiry: 210 };
+        let accepted_daa = 185;
+        assert!(first.warning_due(accepted_daa));
+
+        // The next crossing was already due when the first proof was accepted.
+        let next = ContactWait { receiver: 0, deadline: 115, expiry: accepted_daa + reusable::RESPONSE_TIMEOUT_DAA };
+        for daa in [accepted_daa, 244] {
+            assert_eq!(next.status(0, daa, true, false, false), None);
+            assert_eq!(next.status(1, daa, true, false, false), None);
+        }
+        assert_eq!(next.status(1, 245, true, false, false).as_deref(), Some("Waiting for opponent’s proof · Timeout in ~5s"));
+
+        // If the proof lands later on the corrected chain, recalculate from
+        // the new expiry even though the ball's scheduled crossing is unchanged.
+        let corrected = ContactWait { expiry: next.expiry + 10, ..next };
+        assert_eq!(corrected.status(0, 245, true, false, false), None);
+        assert_eq!(
+            corrected.status(0, 255, true, false, false).as_deref(),
+            Some("Your contact proof is pending · You may be timed out in ~5s")
+        );
+        assert_eq!(corrected.status(1, corrected.expiry, true, false, false).as_deref(), Some("Claiming opponent timeout…"));
+    }
+
     fn key(n: u8) -> Vec<u8> {
         pubkey(&secp256k1::Keypair::from_secret_key(
             &secp256k1::Secp256k1::new(),

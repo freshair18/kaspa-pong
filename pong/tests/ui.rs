@@ -203,17 +203,19 @@ mod controls {
     }
 
     #[test]
-    fn sound_toggle_ignores_held_key_repeats_and_requires_a_new_press() {
+    fn display_and_sound_toggles_ignore_held_key_repeats() {
         let now = Instant::now();
-        let mut keys = PromptKeyFilter::new(true);
-        let code = KeyCode::Char('m');
-        assert_eq!(keys.gameplay(key(code, KeyEventKind::Press), now), Some(GameplayCommand::ToggleSound));
-        for kind in [KeyEventKind::Press, KeyEventKind::Repeat] {
-            assert_eq!(keys.gameplay(key(code, kind), now), None);
+        for (letter, command) in [('m', GameplayCommand::ToggleSound), ('g', GameplayCommand::ToggleBigScores)] {
+            let mut keys = PromptKeyFilter::new(true);
+            let code = KeyCode::Char(letter);
+            assert_eq!(keys.gameplay(key(code, KeyEventKind::Press), now), Some(command));
+            for kind in [KeyEventKind::Press, KeyEventKind::Repeat] {
+                assert_eq!(keys.gameplay(key(code, kind), now), None);
+            }
+            keys.gameplay(key(code, KeyEventKind::Release), now);
+            assert_eq!(keys.gameplay(key(code, KeyEventKind::Press), now), Some(command));
+            assert_eq!(gameplay_line(&letter.to_ascii_uppercase().to_string()), Some(command));
         }
-        keys.gameplay(key(code, KeyEventKind::Release), now);
-        assert_eq!(keys.gameplay(key(code, KeyEventKind::Press), now), Some(GameplayCommand::ToggleSound));
-        assert_eq!(gameplay_line("M"), Some(GameplayCommand::ToggleSound));
     }
 
     #[test]
@@ -1026,7 +1028,7 @@ mod approval_and_rematch {
     }
     #[test]
     fn only_verified_host_requests_start_automatically_and_paste_batch_keeps_the_code() {
-        let ui = Frontend::new(false, false, 1, "testnet").unwrap();
+        let ui = Frontend::new(false, false, 1, "testnet", std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true))).unwrap();
         ui.request_verified_host_rematch();
         assert_eq!(ui.take_rematch_request(), None);
         ui.offer_rematch(Some(RematchOffer::Guest));
@@ -1100,7 +1102,7 @@ mod approval_and_rematch {
 
     #[test]
     fn publishing_an_offer_alone_does_not_create_a_request_or_quit() {
-        let ui = Frontend::new(false, false, 0, "testnet").unwrap();
+        let ui = Frontend::new(false, false, 0, "testnet", std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true))).unwrap();
         ui.offer_rematch(Some(RematchOffer::Guest));
         assert_eq!(ui.take_rematch_request(), None);
         assert!(!ui.quit.load(std::sync::atomic::Ordering::Relaxed));

@@ -20,14 +20,6 @@ A structured conflict ID would avoid both the text parser and the search for a s
 
 Reduce input lag, freezes, rewinds, and stretches where the paddle feels unresponsive. Use feedback from mainnet players to tune the DAA render delay, choose the default ball speed and ball count, and find out which stalls spoil play. Use logs to check whether a reported hitch came from delayed input, a gap in chain updates, or a playback correction. The buffer should smooth short gaps without making normal play feel late.
 
-### Make the move batching window configurable
-
-The default window is 250 ms. A single tap can wait that long before Pong starts building a transaction. Let players shorten the window and see how that changes input lag, fees, and the number of busy lanes. A shorter window can feel better on an isolated tap and worse during a burst if the following moves have to wait for a lane.
-
-Split keypress-to-broadcast time into batching, scheduler wait, and transaction preparation and authorization. When a ready batch waits, record what blocked it and which lane eventually took it.
-
-Add a switch in the game for [one press, one transaction](#one-press-one-transaction).
-
 ### Find where the accepting block notification loses time
 
 Break down the gap from the accepting block's header timestamp to Pong handling `VirtualChainChanged`. On an instrumented node, time the block's first arrival, validation, completion of virtual processing, and notification send. Then time when the client receives the message and when Pong handles it. `BlockAdded` is a useful intermediate signal, but it comes after the node has already done some work. Use the header timestamp for an estimate and same-process timings to isolate individual stages.
@@ -36,47 +28,7 @@ Compare a node we can instrument with public nodes on mainnet and Testnet-10. Se
 
 Time the accepted-chain fetch and local replay separately. For each fetch, record the node, response size, block and transaction counts, and any extra RPC after a reorg.
 
-### Check timeout warnings across successive contacts
-
-The client starts warning six seconds after the scheduled crossing. The timeout gives the receiver 110 DAA from the later of that crossing and the Court's response anchor. If a late resolve gives the next receiver a fresh window for a crossing that was already due, the warning can show immediately with about 11 seconds left.
-
-Consider timing the warning from the same point as expiry, or showing it when a chosen amount of time remains. Check consecutive contacts and reorgs. The covenant should still give the next receiver time to respond. [Contact status](pong/src/queue_launch.rs) · [Expiry calculation](pong/src/engine.rs)
-
-### Keep the original terminal from flashing through
-
-The original shell output can flash through during host and join setup. Several screens open their own terminal session, and closing one restores the original screen. Check whether these handoffs explain the flashes. If they do, consider keeping the alternate screen open across the menu, setup, and match. [Terminal screen handling](pong/src/terminal.rs)
-
-### Explain the blue paddle in the legend
-
-The in-game legend explains the white playing paddle and the red target. When a chain reorg corrects a paddle's position and it turns blue, show a short label such as `Blue: position corrected after reorg` while the highlight is visible. [Paddle legend](pong/src/network_ui.rs)
-
-### Make wallet creation easier to find
-
-A new player currently needs to know about `keygen` before they can get to the menu. Put **Create a wallet** and **Open an existing wallet** at the start. Show the network and receiving address before funding, and make it easy to reopen the same wallet. Keep the explicit CLI path. Watch for accidental duplicate wallets, overwrites, and mainnet/testnet confusion.
-
-### Protect saved wallets with a password
-
-Encrypt the saved signing key so someone who copies the wallet file still needs the password to use it. Unlock once before playing, since Pong needs to sign moves and contacts during a match. Work out when to lock it again, how to upgrade existing wallets, and what players need to back up to recover access if they forget the password.
-
-### Make controls and menus easier to learn
-
-Players missed that they could hold a movement key. Even after finding it, they were unsure when to hold and when to tap. Explain the current controls in the game. Holding a direction can group repeated steps into fewer batches. A burst of separate taps can leave all three movement lanes waiting on transactions, which makes the paddle feel less responsive.
-
-Review option names and grouping for queue creation, consolidation, game and advanced settings, and wallet actions. Give players a short Help option they can find from the menu. A single relevant tip on the completion screen could cover something they just encountered. For example, explain when to hold a movement key, or what happens to an idle queue set when it is included in consolidation.
-
-### Show the preset range when choosing a manual ball speed
-
-Add a hint just below the manual speed choices, such as **Preset speeds range from 5 to 8 DAA per ball step (lower is faster).** This gives players a starting point when adjusting the speed.
-
-### Include reusable queue setup in the main menu fee total
-
-The main menu shows total fees, but it leaves out the network fees paid to create reusable queue sets. Include those fees when the sets are created, and count each setup fee only once even if the set is used in several matches.
-
 ## Ideas to investigate
-
-### Try a prominent score inside the court
-
-The original Pong puts large score digits inside the court. Try that in our terminal court so the score is easy to read at a glance. Keep the ball and paddles visible whenever they cross a digit, and see how it feels in a live game, especially with multiple balls. Does it suit the terminal look, or does it make the court feel crowded?
 
 ### Fetch accepted-chain data just before the notification
 

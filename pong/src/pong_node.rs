@@ -6,6 +6,14 @@ mod broadcast_config_tests {
     use super::*;
 
     #[test]
+    fn interactive_client_can_select_a_wallet_but_direct_commands_still_require_one() {
+        assert!(returns_to_menu(None, false));
+        assert!(!returns_to_menu(Some(&Command::Host { json: false }), false));
+        assert!(returns_to_menu(Some(&Command::Host { json: false }), true));
+        assert!(!returns_to_menu(Some(&Command::Host { json: true }), true));
+    }
+
+    #[test]
     fn mainnet_is_the_default_and_testnet_uses_its_own_endpoints() {
         let dir = tempfile::tempdir().unwrap();
         let local = dir.path().join("node.json");
@@ -53,7 +61,7 @@ mod broadcast_config_tests {
 use clap::{Parser, Subcommand};
 use engine::*;
 use kaspa_pong::{engine, menu, network_ui, node};
-use node::{Config, rpc::Node};
+use node::{Config, rpc::Node, wallet::Wallet};
 use std::{io::IsTerminal, path::PathBuf, time::Duration};
 
 #[derive(Parser)]
@@ -131,9 +139,11 @@ enum Command {
     MenuReserveTarget,
     #[command(skip)]
     MenuSend { address: String, amount_sompi: Option<u64>, fee: node::wallet::SendFee },
+    #[command(skip)]
+    MenuLogout,
 }
-fn keys(wallet: Option<&std::path::Path>) -> Result<(secp256k1::Keypair, secp256k1::Keypair)> {
-    let wallet = node::wallet::Wallet::load(wallet.ok_or("select an explicit wallet with NAME, --player NAME or --wallet FILE")?)?;
+fn keys(wallet: Option<&Wallet>) -> Result<(secp256k1::Keypair, secp256k1::Keypair)> {
+    let wallet = wallet.ok_or("select an explicit wallet with NAME, --player NAME or --wallet FILE")?;
     Ok((wallet.player, wallet.player))
 }
 const CLIENT_STACK_BYTES: usize = 8 * 1024 * 1024;
@@ -181,10 +191,11 @@ fn client_main() -> Result<()> {
     if let Some(name) = &o.player {
         o.wallet = Some(menu::named_wallet(std::path::Path::new("."), name)?);
     }
-    // Reject missing identity before any menu, session/config lookup, wallet
-    // loading or RPC. The read-only node probe uses no key.
+    let menu_mode =
+        std::io::stdin().is_terminal() && std::io::stdout().is_terminal() && returns_to_menu(o.command.as_ref(), o.wallet.is_some());
+    // Commands that need a wallet still require one explicitly outside the interactive menu.
     let needs_wallet = !matches!(&o.command, Some(Command::Keygen { .. } | Command::Probe | Command::BroadcastProbe { .. }));
-    if needs_wallet && o.wallet.is_none() {
+    if needs_wallet && o.wallet.is_none() && !menu_mode {
         return Err("select an explicit wallet before starting Pong.\nUsage: .\\pong WALLET_NAME [host|join]\n   or: .\\pong --wallet FILE [host|join]\nWallets are never selected from defaults, environment variables or saved sessions.".into());
     }
     if let Some(path) = &o.wallet {
@@ -192,7 +203,8 @@ fn client_main() -> Result<()> {
     }
     if let Some(Command::RecoverQueues { seconds }) = &o.command {
         let config = selected_config(&o, local_config)?;
-        let (player, payer) = keys(o.wallet.as_deref())?;
+        let Some(wallet) = o.wallet.as_deref().map(menu::open_wallet).transpose()?.flatten() else { return Ok(()) };
+        let (player, payer) = keys(Some(&wallet))?;
         let _signer_locks = node::reservations::signer_locks(&config.network, &player, &payer)?;
         node::queue_service::Service::rewrite_saved_journal(&config, &player)?;
         if *seconds > 0 {
@@ -220,8 +232,41 @@ fn client_main() -> Result<()> {
         }
         return Ok(());
     }
-    let menu_mode =
-        std::io::stdin().is_terminal() && std::io::stdout().is_terminal() && returns_to_menu(o.command.as_ref(), o.wallet.is_some());
+    let screen = menu_mode.then(kaspa_pong::terminal::AlternateScreen::enter).transpose()?;
+    loop {
+        let mut wallet = if needs_wallet { o.wallet.as_deref().map(menu::open_wallet).transpose()?.flatten() } else { None };
+        if wallet.is_none() && needs_wallet {
+            if !menu_mode || o.command.is_some() {
+                return Ok(());
+            }
+            let config = selected_config(&o, local_config)?;
+            let Some((path, selected_wallet)) = menu::interactive_select_wallet(std::path::Path::new("."), &config.network)? else {
+                return Ok(());
+            };
+            o.wallet = Some(path);
+            wallet = Some(selected_wallet);
+        }
+        let (logout, last_error) = run_session(&mut o, local_config, wallet.as_ref(), menu_mode)?;
+        if !logout {
+            drop(screen);
+            if let Some(error) = last_error {
+                eprintln!("{error}");
+            }
+            return Ok(());
+        }
+        drop(wallet);
+        o.wallet = None;
+    }
+}
+
+fn run_session(
+    o: &mut Options,
+    local_config: &std::path::Path,
+    wallet: Option<&Wallet>,
+    menu_mode: bool,
+) -> Result<(bool, Option<String>)> {
+    let menu_uses_stderr_terminal = menu_mode && std::io::stderr().is_terminal();
+    let mut logout = false;
     let mut next_command = o.command.take();
     let mut menu_error = None;
     let mut menu_player = None;
@@ -251,9 +296,9 @@ fn client_main() -> Result<()> {
                 )
             )
         {
-            let (player, payer) = keys(o.wallet.as_deref())?;
+            let (player, payer) = keys(wallet)?;
             if menu_mode {
-                let menu_config = selected_config(&o, local_config)?;
+                let menu_config = selected_config(o, local_config)?;
                 let identity = node::wallet::public_identity(&menu_config.network, &player)?;
                 menu_player = Some(menu::MenuIdentity {
                     wallet_name: o
@@ -275,7 +320,7 @@ fn client_main() -> Result<()> {
                 });
                 menu_lookup = Some((menu_config, pubkey(&player)));
             }
-            let mut c = selected_config(&o, local_config)?;
+            let mut c = selected_config(o, local_config)?;
             c.game_fee_cap = true;
             c.fee_sompi = 50_000_000;
             _signer_locks = node::reservations::signer_locks(&c.network, &player, &payer)?;
@@ -331,6 +376,10 @@ fn client_main() -> Result<()> {
             let Some(command) = selected else {
                 return Ok(());
             };
+            if matches!(command, Command::MenuLogout) {
+                logout = true;
+                return Ok(());
+            }
             match &command {
                 Command::Host { .. } => node::rpc::startup::phase("host_start", command_received),
                 Command::Join { .. } => node::rpc::startup::phase("join_start", command_received),
@@ -342,7 +391,7 @@ fn client_main() -> Result<()> {
                 if let Some((config, _)) = &mut menu_lookup {
                     config.broadcast.nodes = nodes;
                 }
-                let config = selected_config(&o, local_config)?;
+                let config = selected_config(o, local_config)?;
                 let mut connection = shared.clone();
                 // Reconfigure in the background so returning to the menu stays responsive.
                 runtime.spawn(async move {
@@ -352,15 +401,14 @@ fn client_main() -> Result<()> {
                 continue;
             }
             if let Command::MenuReserveTarget = command {
-                let config = selected_config(&o, local_config)?;
+                let config = selected_config(o, local_config)?;
                 let config_path = o.config.as_deref().unwrap_or(local_config);
                 let _entered = runtime.enter();
-                menu_error = queue_launch::configure_reserve_target(&config, config_path, o.wallet.as_deref(), &shared)
-                    .err()
-                    .map(|error| error.to_string());
+                menu_error =
+                    queue_launch::configure_reserve_target(&config, config_path, wallet, &shared).err().map(|error| error.to_string());
                 continue;
             }
-            let mut c = selected_config(&o, local_config)?;
+            let mut c = selected_config(o, local_config)?;
             if matches!(
                 &command,
                 Command::Host { .. } | Command::Join { .. } | Command::Queues | Command::Consolidate | Command::Resume
@@ -397,7 +445,7 @@ fn client_main() -> Result<()> {
                     | Command::MenuSend { .. }
             ) && signer_network.as_deref() != Some(&c.network)
             {
-                let (player, payer) = keys(o.wallet.as_deref())?;
+                let (player, payer) = keys(wallet)?;
                 let locks = node::reservations::signer_locks(&c.network, &player, &payer)?;
                 _signer_locks = locks;
                 signer_network = Some(c.network.clone());
@@ -416,43 +464,50 @@ fn client_main() -> Result<()> {
                 return Ok(());
             }
             if matches!(command, Command::Address) {
-                let (player, _) = keys(o.wallet.as_deref())?;
+                let (player, _) = keys(wallet)?;
                 println!("{}", node::wallet::public_identity(&c.network, &player)?);
                 return Ok(());
             }
             if matches!(command, Command::Host { .. } | Command::Join { .. })
+                && !menu_uses_stderr_terminal
                 && let Some(path) = &o.wallet
             {
-                let identity = node::wallet::Wallet::load(path)?;
-                eprintln!("Wallet: {}\nYour public player key: {}", path.display(), identity.player.x_only_public_key().0);
+                let (player, _) = keys(wallet)?;
+                eprintln!("Wallet: {}\nYour public player key: {}", path.display(), player.x_only_public_key().0);
             }
-            let result = runtime.block_on(Box::pin(execute(
-                command,
-                c,
-                o.wallet.as_deref(),
-                &mut shared,
-                command_received,
-                settings,
-                menu_mode,
-            )));
+            let result =
+                runtime.block_on(Box::pin(execute(command, c, wallet, &mut shared, command_received, &mut settings, menu_mode)));
             if !menu_mode {
                 return result;
             }
             menu_error = result.err().map(|error| error.to_string());
-            if let Some(error) = &menu_error {
-                eprintln!("{error}");
+            if !menu_uses_stderr_terminal {
+                if let Some(error) = &menu_error {
+                    eprintln!("{error}");
+                }
+                eprintln!("Back to main menu. Started matches remain active and may be lost by timeout.");
             }
-            eprintln!("Back to main menu. Started matches remain active and may be lost by timeout.");
         }
     })();
     if let Some(task) = fee_worker.take() {
         task.abort();
     }
-    runtime.block_on(async {
-        let _ = tokio::time::timeout(Duration::from_secs(30), shared.close()).await;
-    });
-    runtime.shutdown_timeout(Duration::from_secs(1));
-    outcome
+    if menu_mode || logout {
+        // Drain only active transaction requests, including fan-out after the
+        // first acknowledgement. Runtime drop cancels polling and waits for
+        // any blocking journal writes before we release the wallet.
+        let _drained = runtime.block_on(shared.drain_transaction_rpcs());
+        drop(runtime);
+        if let Some(wallet) = wallet {
+            node::queue_service::Service::release_wallet(&wallet.player);
+        }
+    } else {
+        runtime.block_on(async {
+            let _ = tokio::time::timeout(Duration::from_secs(30), shared.close()).await;
+        });
+        runtime.shutdown_timeout(Duration::from_secs(1));
+    }
+    outcome.map(|()| (logout, menu_uses_stderr_terminal.then_some(menu_error).flatten()))
 }
 
 fn selected_config(o: &Options, local_config: &std::path::Path) -> Result<Config> {
@@ -497,7 +552,7 @@ fn selected_config(o: &Options, local_config: &std::path::Path) -> Result<Config
 }
 
 fn returns_to_menu(command: Option<&Command>, has_wallet: bool) -> bool {
-    has_wallet && matches!(command, None | Some(Command::Host { json: false, .. } | Command::Join { json: false, .. }))
+    command.is_none() || (has_wallet && matches!(command, Some(Command::Host { json: false, .. } | Command::Join { json: false, .. })))
 }
 
 trait CommandPrompts {
@@ -509,20 +564,26 @@ trait CommandPrompts {
     fn fee_policy(&mut self) -> Result<menu::Prompt<node::fee_policy::FeePolicy>>;
     fn send_fee(&mut self) -> Result<menu::Prompt<node::wallet::SendFee>>;
     fn playback_base(&mut self) -> Result<menu::Prompt<u64>>;
+    fn move_batch_configuration(&mut self) -> Result<menu::Prompt<u64>>;
     fn broadcast_nodes(&mut self) -> Result<menu::Prompt<usize>>;
     fn auto_accept(&mut self) -> Result<menu::Prompt<u64>>;
 }
 struct ConsolePrompts<'a> {
     interactive: bool,
     error: Option<&'a str>,
+    warning: Option<&'static str>,
     player: Option<&'a menu::MenuIdentity>,
     broadcast_nodes: usize,
 }
 impl CommandPrompts for ConsolePrompts<'_> {
     fn action(&mut self, settings: menu::GameSettings) -> Result<Option<menu::Action>> {
+        let warning = self.warning.take();
         Ok(if self.interactive {
-            menu::interactive_action(self.error, self.player, settings, self.broadcast_nodes)?
+            menu::interactive_action(self.error, warning, self.player, settings, self.broadcast_nodes)?
         } else {
+            if let Some(warning) = warning {
+                println!("{warning}");
+            }
             menu::action(&mut std::io::stdin().lock(), &mut std::io::stdout().lock(), settings, self.broadcast_nodes)?
         })
     }
@@ -579,6 +640,13 @@ impl CommandPrompts for ConsolePrompts<'_> {
             menu::auto_accept(&mut std::io::stdin().lock(), &mut std::io::stdout().lock())?
         })
     }
+    fn move_batch_configuration(&mut self) -> Result<menu::Prompt<u64>> {
+        let choice = menu::move_batch_configuration()?;
+        if choice == menu::Prompt::Selected(0) {
+            self.warning = Some("Batching off. Each step can cost a separate network fee.");
+        }
+        Ok(choice)
+    }
     fn broadcast_nodes(&mut self) -> Result<menu::Prompt<usize>> {
         Ok(if self.interactive {
             menu::interactive_broadcast_nodes()?
@@ -602,7 +670,7 @@ fn prompted_command(
     broadcast_nodes: usize,
 ) -> Result<Option<Command>> {
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    prompted_command_with(command, &mut ConsolePrompts { interactive, error, player, broadcast_nodes }, settings)
+    prompted_command_with(command, &mut ConsolePrompts { interactive, error, warning: None, player, broadcast_nodes }, settings)
 }
 fn prompted_command_with(
     mut command: Option<Command>,
@@ -618,6 +686,7 @@ fn prompted_command_with(
                 Some(menu::Action::ConfigureReserveTarget) => Command::MenuReserveTarget,
                 Some(menu::Action::Consolidate) => Command::Consolidate,
                 Some(menu::Action::Resume) => Command::Resume,
+                Some(menu::Action::Logout) => Command::MenuLogout,
                 Some(menu::Action::Host) => Command::Host { json: false },
                 Some(menu::Action::Join) => Command::Join { code: None, json: false },
                 Some(menu::Action::Send) => {
@@ -666,6 +735,14 @@ fn prompted_command_with(
                     menu::Prompt::Back => continue,
                     menu::Prompt::Exit => return Ok(None),
                 },
+                Some(menu::Action::ConfigureMoveBatching) => match prompts.move_batch_configuration()? {
+                    menu::Prompt::Selected(ms) => {
+                        network_ui::set_move_batch_ms(ms);
+                        continue;
+                    }
+                    menu::Prompt::Back => continue,
+                    menu::Prompt::Exit => return Ok(None),
+                },
                 Some(menu::Action::ConfigurePlayback) => match prompts.playback_base()? {
                     menu::Prompt::Selected(value) => {
                         network_ui::set_playback_base(value);
@@ -696,10 +773,10 @@ fn prompted_command_with(
 async fn execute(
     command: Command,
     c: Config,
-    wallet: Option<&std::path::Path>,
+    wallet: Option<&Wallet>,
     shared: &mut node::rpc::startup::Connection,
     command_received: std::time::Instant,
-    settings: menu::GameSettings,
+    settings: &mut menu::GameSettings,
     menu_mode: bool,
 ) -> Result<()> {
     let (command, send_all, send_fee) = match command {
@@ -713,9 +790,18 @@ async fn execute(
             return queue_launch::host(&c, wallet, json, shared, settings, command_received).await;
         }
         Command::Join { code, json } => {
-            return queue_launch::join(&c, wallet, code.as_deref().ok_or("missing game code")?, json, shared, command_received).await;
+            return queue_launch::join(
+                &c,
+                wallet,
+                code.as_deref().ok_or("missing game code")?,
+                json,
+                shared,
+                command_received,
+                &mut settings.big_scores,
+            )
+            .await;
         }
-        Command::Queues => return queue_launch::wallet(&c, wallet, shared, settings).await,
+        Command::Queues => return queue_launch::wallet(&c, wallet, shared, *settings).await,
         Command::Consolidate => return queue_launch::consolidate(&c, wallet, shared).await,
         Command::Resume => return queue_launch::resume(&c, wallet, shared, false).await,
         Command::Send { address, amount_sompi } => {
@@ -744,8 +830,7 @@ async fn execute(
                 if !menu::interactive_send_preview(&address, transaction.outputs[0].value, fee)? {
                     return Ok(());
                 }
-                let txid = n.submit(&transaction).await?;
-                println!("{txid}");
+                let txid = shared.submit(&n, &transaction).await?;
                 menu::interactive_send_result(&txid.to_string())?;
                 return Ok(());
             }
@@ -753,12 +838,12 @@ async fn execute(
             if send_all {
                 let (tx, fee) = node::wallet::prepare_send_all_with_fee(&n, &c, &player, &address, send_fee).await?;
                 eprintln!("Transaction fee: {} KAS", menu::format_kas(fee));
-                println!("{}", n.submit(&tx).await?);
+                println!("{}", shared.submit(&n, &tx).await?);
                 return Ok(());
             }
             let (tx, fee) = node::wallet::prepare_send_with_fee(&n, &c, &player, &address, amount_sompi, send_fee).await?;
             eprintln!("Transaction fee: {} KAS", menu::format_kas(fee));
-            let txid = n.submit(&tx).await?;
+            let txid = shared.submit(&n, &tx).await?;
             println!("{txid}");
             return Ok(());
         }

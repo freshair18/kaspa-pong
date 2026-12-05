@@ -2705,12 +2705,14 @@ dependencies = [
  "kaspa-rpc-core",
  "kaspa-txscript",
  "kaspa-wrpc-client",
+ "ring",
  "secp256k1",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "url",
+ "zeroize",
 ]
 
 [[package]]

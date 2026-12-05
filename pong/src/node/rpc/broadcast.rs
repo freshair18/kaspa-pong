@@ -212,12 +212,14 @@ impl Pool {
         tx: &Transaction,
         stale_spends: Vec<ReplacementCandidate>,
         timeout: bool,
+        transaction_rpcs: Option<&super::startup::TransactionRpcs>,
     ) -> SubmissionResult {
         let permit = self.state.slots.clone().acquire_owned().await.map_err(|_| "broadcast pool closed")?;
         let _gate = self.state.gate.lock().unwrap();
         if self.state.stopping.load(Ordering::Acquire) {
             return Err("broadcast pool is stopping; no submission started".into());
         }
+        let transaction_rpc = transaction_rpcs.map(super::startup::TransactionRpcs::start).transpose()?;
         let peers = self.state.peers.lock().unwrap().clone();
         let id = tx.id();
         let submission =
@@ -240,6 +242,7 @@ impl Pool {
         // ack or caller cancellation. A failure is returned only after ALL attempts end.
         tokio::spawn(async move {
             let _permit = permit;
+            let _transaction_rpc = transaction_rpc;
             run_attempts(attempts, id, state.log.clone(), sender).await;
             state.active.fetch_sub(1, Ordering::AcqRel);
         });
