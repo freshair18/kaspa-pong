@@ -1,6 +1,11 @@
 //! Immediate menu choices; player keys and game codes use explicit text entry.
-use super::{engine::GameSpeed, terminal::PromptKey};
+use super::{
+    engine::GameSpeed,
+    node::wallet::Wallet,
+    terminal::{PasswordInput, PromptKey, RecoveryInput},
+};
 use std::{
+    fmt::Write as _,
     io::{self, BufRead, IsTerminal, Write},
     path::{Path, PathBuf},
 };
@@ -67,7 +72,13 @@ impl GameSettings {
 pub enum Balance {
     Loading,
     Unavailable,
-    Coins(Vec<super::engine::Funding>),
+    Coins { coins: Vec<super::engine::Funding>, daa: Option<u64>, coinbase_maturity: u64 },
+}
+pub enum OtherAddressBalance {
+    NotApplicable,
+    Scanning,
+    Known(Balance),
+    Unavailable,
 }
 pub struct MenuIdentity {
     pub wallet_name: String,
@@ -75,29 +86,40 @@ pub struct MenuIdentity {
     pub address: String,
     pub network: String,
     pub balance: std::sync::Arc<std::sync::Mutex<Balance>>,
+    pub other_balance: std::sync::Arc<std::sync::Mutex<OtherAddressBalance>>,
 }
 pub fn format_kas(amount: u64) -> String {
     let fraction = format!("{:08}", amount % 100_000_000);
     let fraction = fraction.trim_end_matches('0');
     if fraction.is_empty() { format!("{}", amount / 100_000_000) } else { format!("{}.{fraction}", amount / 100_000_000) }
 }
-fn balance_text(balance: &Balance, reserved: &[kaspa_consensus_core::tx::TransactionOutpoint], queue_balance: u64) -> String {
-    match balance {
-        Balance::Loading => "Loading...".into(),
-        Balance::Unavailable => "Unavailable".into(),
-        Balance::Coins(coins) => {
-            let amount = coins
-                .iter()
-                .filter(|coin| !reserved.contains(&coin.outpoint))
-                .try_fold(queue_balance, |sum, coin| sum.checked_add(coin.utxo.amount));
-            match amount {
-                Some(amount) => {
-                    format!("{} KAS", format_kas(amount))
-                }
-                None => "Unavailable".into(),
+fn balance_amount(balance: &Balance, reserved: Option<&[kaspa_consensus_core::tx::TransactionOutpoint]>) -> Option<u64> {
+    let Balance::Coins { coins, daa, coinbase_maturity } = balance else {
+        return None;
+    };
+    coins
+        .iter()
+        .filter(|coin| {
+            if let Some(reserved) = reserved {
+                !reserved.contains(&coin.outpoint) && super::node::wallet::mature_wallet_coin(coin, *daa, *coinbase_maturity)
+            } else {
+                super::node::wallet::ordinary_confirmed_coin(coin)
             }
-        }
+        })
+        .try_fold(0u64, |sum, coin| sum.checked_add(coin.utxo.amount))
+}
+
+fn balance_text(
+    balance: &Balance,
+    reserved: Option<&[kaspa_consensus_core::tx::TransactionOutpoint]>,
+    other_amount: Option<u64>,
+) -> String {
+    if matches!(balance, Balance::Loading) {
+        return "Loading...".into();
     }
+    balance_amount(balance, reserved)
+        .and_then(|amount| amount.checked_add(other_amount?))
+        .map_or_else(|| "Unavailable".into(), |amount| format!("{} KAS", format_kas(amount)))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -109,6 +131,7 @@ pub enum Action {
     Queues,
     Consolidate,
     Resume,
+    ShowRecoveryPhrase,
     ConfigureFee,
     ConfigurePlayback,
     ConfigureBroadcast,
@@ -582,62 +605,377 @@ pub fn interactive_send_preview(address: &str, amount: u64, fee: u64) -> io::Res
         }
     }
 }
-fn wallet_paths(root: &Path, name: &str) -> io::Result<(PathBuf, PathBuf)> {
+fn wallet_paths(root: &Path, name: &str) -> io::Result<[PathBuf; 5]> {
     if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') {
-        return Err(io::Error::other("wallet names may contain letters, numbers, - and _; use --wallet for a file path"));
+        return Err(io::Error::other("Use letters, numbers, - or _ for the wallet name, or pass --wallet FILE."));
     }
-    Ok((root.join("wallets").join(name).join("wallet.json"), root.join(format!("{name}.wallet.json"))))
+    let folder = root.join("wallets");
+    let personal = folder.join(name);
+    Ok([
+        personal.join("wallet.wallet"),
+        personal.join("wallet.json"),
+        folder.join(format!("{name}.wallet")),
+        folder.join(format!("{name}.wallet.json")),
+        root.join(format!("{name}.wallet.json")),
+    ])
 }
 
 /// Resolve only an explicitly named wallet; never inspect its private contents.
 pub fn named_wallet(root: &Path, name: &str) -> io::Result<PathBuf> {
-    let (personal, existing) = wallet_paths(root, name)?;
-    match (personal.is_file(), existing.is_file()) {
-        (true, false) => Ok(personal),
-        (false, true) => Ok(existing),
-        (true, true) => Err(io::Error::other("wallet name is ambiguous; select its exact path with --wallet FILE")),
-        _ => Err(io::Error::other(format!("wallet '{name}' not found; use --wallet FILE or wallets/{name}/wallet.json"))),
+    let mut matches = wallet_paths(root, name)?.into_iter().filter(|path| path.is_file());
+    let path = matches
+        .next()
+        .ok_or_else(|| io::Error::other(format!("wallet '{name}' not found; use --wallet FILE or wallets/{name}/wallet.wallet")))?;
+    if matches.next().is_some() {
+        return Err(io::Error::other("wallet name is ambiguous; select its exact path with --wallet FILE"));
     }
+    Ok(path)
 }
 
-fn create_named_wallet(root: &Path, name: &str, password: &str) -> super::engine::Result<(PathBuf, super::node::wallet::Wallet)> {
-    let (path, legacy) = wallet_paths(root, name)?;
-    if path.try_exists()? || legacy.try_exists()? {
-        return Err("A wallet with that name already exists. Choose Open an existing wallet or use another name.".into());
+fn unused_wallet_path(root: &Path, name: &str) -> super::engine::Result<PathBuf> {
+    let paths = wallet_paths(root, name)?;
+    for candidate in &paths {
+        if candidate.try_exists()? {
+            return Err("A wallet with that name already exists. Choose another name.".into());
+        }
     }
-    let wallet = super::node::wallet::Wallet::generate()?;
-    if password.is_empty() {
+    let [path, ..] = paths;
+    Ok(path)
+}
+
+fn save_named_wallet(root: &Path, name: &str, password: &str, wallet: &Wallet) -> super::engine::Result<PathBuf> {
+    let path = unused_wallet_path(root, name)?;
+    if password.trim().is_empty() {
         wallet.save_new(&path)?;
     } else {
         wallet.save_new_encrypted(&path, password)?;
     }
-    Ok((path, wallet))
+    Ok(path)
 }
 
 fn wallet_password(terminal: &super::terminal::Terminal, label: &str) -> io::Result<Prompt<zeroize::Zeroizing<String>>> {
-    interactive_line_on(terminal, label, false, true)
+    use std::time::Duration;
+    use zeroize::Zeroizing;
+
+    terminal.begin_prompt()?;
+    let mut password = Zeroizing::new(String::new());
+    let mut visible = true;
+    let mut redraw = true;
+    let mut last_size = None;
+    loop {
+        let size = crossterm::terminal::size().unwrap_or((80, 24));
+        if redraw || last_size != Some(size) {
+            let width = usize::from(size.0.saturating_sub(1));
+            let label = super::network_ui::wrap_rematch_frame(label, width);
+            let frame = password_frame(&label, &password, visible, width);
+            terminal.draw_private_frame(&frame, None)?;
+            last_size = Some(size);
+            redraw = false;
+        }
+        match terminal.password_input(Duration::from_millis(100))? {
+            Some(PasswordInput::Key(key @ (PromptKey::Back | PromptKey::Exit | PromptKey::Enter))) => {
+                terminal.draw_with_panels(label, None, None)?;
+                return Ok(if key == PromptKey::Enter { Prompt::Selected(password) } else { Prompt::Back });
+            }
+            Some(PasswordInput::Key(PromptKey::Character(ch))) if !ch.is_control() => password.push(ch),
+            Some(PasswordInput::Key(PromptKey::Backspace)) => {
+                password.pop();
+            }
+            Some(PasswordInput::ToggleVisibility) => visible = !visible,
+            _ => continue,
+        }
+        redraw = true;
+    }
 }
 
-pub fn open_wallet(path: &Path) -> super::engine::Result<Option<super::node::wallet::Wallet>> {
-    use super::node::wallet::{PasswordRequired, Wallet, WalletAuthenticationFailed};
+fn password_frame(label: &str, password: &str, visible: bool, width: usize) -> zeroize::Zeroizing<String> {
+    let mut frame = zeroize::Zeroizing::new(format!("{label}\n\n"));
+    let start = password.char_indices().rev().nth(width.saturating_sub(2)).map_or(0, |(index, _)| index);
+    for ch in password[start..].chars() {
+        frame.push(if visible { ch } else { '*' });
+    }
+    let toggle = if visible { "hide" } else { "show" };
+    let _ = write!(frame, "▏\n\nEnter: continue · Esc: back\nF2 / Alt+H: {toggle} input");
+    frame
+}
 
-    match Wallet::load(path) {
-        Ok(wallet) => Ok(Some(wallet)),
-        Err(error) if error.is::<PasswordRequired>() && interactive_tty() => {
-            let terminal = super::terminal::Terminal::new()?;
-            let title = format!("Unlock wallet\n{}", path.display());
-            let mut label = title.clone();
-            loop {
-                let Prompt::Selected(password) = wallet_password(&terminal, &label)? else { return Ok(None) };
-                terminal.draw_with_panels(&title, Some("Verifying password…"), None)?;
-                match Wallet::load_with_password(path, Some(&password)) {
-                    Ok(wallet) => return Ok(Some(wallet)),
-                    Err(error) if error.is::<WalletAuthenticationFailed>() => label = format!("{title}\n\n{error}. Try again."),
-                    Err(error) => return Err(error),
+pub fn open_wallet(path: &Path) -> super::engine::Result<Option<Wallet>> {
+    use super::node::wallet::{Bip39AuthenticationFailed, Bip39PassphraseRequired, PasswordRequired, WalletAuthenticationFailed};
+
+    let mut result = Wallet::load(path);
+    if !interactive_tty() || result.is_ok() {
+        return result.map(Some);
+    }
+    let terminal = super::terminal::Terminal::new()?;
+    let title = format!("Unlock wallet\n{}", path.display());
+    let mut password = None;
+    loop {
+        match result {
+            Ok(wallet) => return Ok(Some(wallet)),
+            Err(error) => {
+                let label = if error.is::<PasswordRequired>() {
+                    format!("{title}\n\nWallet file password")
+                } else if error.is::<WalletAuthenticationFailed>() {
+                    format!("{title}\n\n{error}. Try again.\nWallet file password")
+                } else if error.is::<Bip39PassphraseRequired>() {
+                    format!("{title}\n\nBIP39 passphrase")
+                } else if error.is::<Bip39AuthenticationFailed>() {
+                    format!("{title}\n\n{error}. Try again.\nBIP39 passphrase")
+                } else {
+                    return Err(error);
+                };
+                let Prompt::Selected(secret) = wallet_password(&terminal, &label)? else { return Ok(None) };
+                result = if error.is::<Bip39PassphraseRequired>() || error.is::<Bip39AuthenticationFailed>() {
+                    terminal.draw_with_panels(&title, Some("Verifying BIP39 passphrase…"), None)?;
+                    Wallet::load_with_secrets(path, password.as_deref().map(String::as_str), Some(&secret))
+                } else {
+                    terminal.draw_with_panels(&title, Some("Verifying password…"), None)?;
+                    let result = Wallet::load_with_password(path, Some(&secret));
+                    password = Some(secret);
+                    result
+                };
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct RecoveryDraft {
+    text: zeroize::Zeroizing<String>,
+    cursor: usize,
+}
+
+impl RecoveryDraft {
+    fn insert(&mut self, text: &str) {
+        for ch in text.chars() {
+            let ch = if ch.is_whitespace() {
+                ' '
+            } else if ch.is_control() {
+                continue;
+            } else {
+                ch
+            };
+            if self.text.len() + ch.len_utf8() > 512 {
+                break;
+            }
+            if ch == ' ' && (self.cursor == 0 || self.text[..self.cursor].ends_with(' ') || self.text[self.cursor..].starts_with(' '))
+            {
+                continue;
+            }
+            self.text.insert(self.cursor, ch);
+            self.cursor += ch.len_utf8();
+        }
+    }
+
+    fn left(&mut self) {
+        if let Some(ch) = self.text[..self.cursor].chars().next_back() {
+            self.cursor -= ch.len_utf8();
+        }
+    }
+
+    fn right(&mut self) {
+        if let Some(ch) = self.text[self.cursor..].chars().next() {
+            self.cursor += ch.len_utf8();
+        }
+    }
+
+    fn backspace(&mut self) {
+        let end = self.cursor;
+        self.left();
+        if self.cursor != end {
+            self.text.remove(self.cursor);
+        }
+    }
+
+    fn input_line(&self, width: usize, visible: bool) -> zeroize::Zeroizing<String> {
+        let display = |ch| if visible || ch == ' ' { ch } else { '*' };
+        let after = self.text[self.cursor..].chars().map(display).take(width / 2);
+        let after_len = after.clone().count();
+        let limit = width.saturating_sub(after_len + 1);
+        let before = &self.text[..self.cursor];
+        let start = before.char_indices().rev().nth(limit).map_or(0, |(index, ch)| index + ch.len_utf8());
+        zeroize::Zeroizing::new(before[start..].chars().map(display).chain(std::iter::once('▏')).chain(after).collect())
+    }
+
+    fn invalid_word(&self, composing: bool) -> Option<usize> {
+        let words = kaspa_bip32::Language::English.wordlist();
+        let mut tokens = self.text.split_whitespace().enumerate().peekable();
+        while let Some((index, word)) = tokens.next() {
+            if index >= 24 {
+                break;
+            }
+            // While the last word is being typed, an English word-list prefix
+            // can still become valid. A separator or paste completes the word.
+            let allow_prefix = composing && tokens.peek().is_none() && self.cursor == self.text.len() && !self.text.ends_with(' ');
+            let matches = words.iter().any(|entry| {
+                entry.eq_ignore_ascii_case(word)
+                    || (allow_prefix && entry.get(..word.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(word)))
+            });
+            if !matches {
+                return Some(index + 1);
+            }
+        }
+        None
+    }
+}
+
+fn recovery_frame(draft: &RecoveryDraft, width: usize, visible: bool) -> zeroize::Zeroizing<String> {
+    let filled = draft.text.split_whitespace().count();
+    let prefix = &draft.text[..draft.cursor];
+    let active = (prefix.split_whitespace().count() + usize::from(prefix.is_empty() || prefix.ends_with(' '))).clamp(1, 24);
+    let columns = (width / 8).clamp(1, 8);
+    let mut grid = String::new();
+    for number in 1..=24 {
+        let state = if number <= filled { '✓' } else { '·' };
+        if number == active {
+            let _ = write!(grid, "[{number:02} {state}]");
+        } else {
+            let _ = write!(grid, " {number:02} {state} ");
+        }
+        grid.push(if number % columns == 0 { '\n' } else { ' ' });
+    }
+    let toggle = if visible { "hide" } else { "show" };
+    let header = format!(
+        "IMPORT WALLET · RECOVERY WORDS\nPaste or type 24 English words in order.\nEnter the optional “25th word” (BIP39 passphrase) on the next screen.\n{filled} / 24 words filled · brackets mark your position\n{grid}",
+    );
+    let mut frame = zeroize::Zeroizing::new(super::network_ui::wrap_rematch_frame(&header, width));
+    let input = draft.input_line(width, visible);
+    frame.push('\n');
+    frame.push_str(&input);
+    frame.push_str(&format!(
+        "\nEnter: check phrase · Esc: cancel\n←/→: move · Backspace: delete · Ctrl+U: clear\nF2 / Alt+H: {toggle} words"
+    ));
+    frame
+}
+
+fn recovery_words(
+    terminal: &super::terminal::Terminal,
+    draft: &mut RecoveryDraft,
+) -> super::engine::Result<Option<kaspa_bip32::Mnemonic>> {
+    use zeroize::Zeroize;
+    let _paste = terminal.begin_recovery_prompt()?;
+    let mut error = String::new();
+    let mut visible = true;
+    let mut composing = false;
+    let mut redraw = true;
+    let mut last_size = None;
+    loop {
+        let size = crossterm::terminal::size().unwrap_or((80, 24));
+        if redraw || last_size != Some(size) {
+            let width = usize::from(size.0.saturating_sub(1));
+            let warning = if !error.is_empty() {
+                Some(error.clone())
+            } else if draft.text.split_whitespace().count() > 24 {
+                Some("Enter the optional 25th word on the next screen.".into())
+            } else {
+                draft.invalid_word(composing).map(|word| format!("Word {word} is outside the English BIP39 list."))
+            };
+            let frame = recovery_frame(draft, width, visible);
+            terminal.draw_private_frame(&frame, warning.as_deref())?;
+            last_size = Some(size);
+            redraw = false;
+        }
+        let mut input = terminal.recovery_input(std::time::Duration::from_millis(100))?.into_iter().peekable();
+        while let Some(event) = input.next() {
+            redraw = true;
+            match event {
+                RecoveryInput::Key(PromptKey::Back | PromptKey::Exit) => {
+                    terminal.draw_with_panels("IMPORT WALLET", None, None)?;
+                    return Ok(None);
+                }
+                RecoveryInput::ToggleVisibility => visible = !visible,
+                RecoveryInput::Key(PromptKey::Enter) => {
+                    // Some terminals paste a line break as Enter. Incomplete
+                    // lines and Enter within a batch of pasted keys are separators.
+                    if input.peek().is_some() {
+                        draft.insert(" ");
+                        composing = false;
+                        continue;
+                    }
+                    if draft.text.split_whitespace().count() < 24 {
+                        draft.insert(" ");
+                    }
+                    match Wallet::parse_recovery_phrase(&draft.text) {
+                        Ok(mnemonic) => {
+                            terminal.draw_with_panels("IMPORT WALLET", None, None)?;
+                            return Ok(Some(mnemonic));
+                        }
+                        Err(_) if draft.text.split_whitespace().count() > 24 => {
+                            error = "Enter the optional 25th word on the next screen.".into();
+                        }
+                        Err(reason) => error = reason.to_string(),
+                    }
+                }
+                RecoveryInput::Key(PromptKey::Character(ch)) => {
+                    draft.insert(ch.encode_utf8(&mut [0; 4]));
+                    composing = !ch.is_whitespace();
+                    error.clear();
+                }
+                RecoveryInput::Paste(text) => {
+                    draft.insert(&text);
+                    composing = false;
+                    error.clear();
+                }
+                RecoveryInput::Key(PromptKey::Backspace) => {
+                    draft.backspace();
+                    composing = true;
+                    error.clear();
+                }
+                RecoveryInput::Key(PromptKey::Previous) => draft.left(),
+                RecoveryInput::Key(PromptKey::Next) => draft.right(),
+                RecoveryInput::Clear => {
+                    draft.text.zeroize();
+                    draft.cursor = 0;
+                    error.clear();
                 }
             }
         }
-        Err(error) => Err(error),
+    }
+}
+
+fn import_wallet(terminal: &super::terminal::Terminal, network: &str) -> super::engine::Result<Option<Wallet>> {
+    let mut draft = RecoveryDraft::default();
+    while let Some(mnemonic) = recovery_words(terminal, &mut draft)? {
+        loop {
+            let Prompt::Selected(passphrase) = wallet_password(
+                terminal,
+                "IMPORT WALLET · OPTIONAL 25TH WORD\n\nEnter the original BIP39 passphrase, including any spaces.\nLeave it blank if you did not set one. That is Pong’s default.\nYou will choose a wallet file password separately.",
+            )?
+            else {
+                break;
+            };
+            terminal.draw_with_panels("IMPORT WALLET", Some("Deriving game address…"), None)?;
+            let wallet = Wallet::import_mnemonic(mnemonic.clone(), &passphrase)?;
+            let identity = super::node::wallet::public_identity(network, &wallet.player)?;
+            let address = identity["address"].as_str().ok_or("wallet address unavailable")?;
+            let passphrase_state = if wallet.bip39_passphrase().is_some() { "Entered" } else { "None" };
+            let frame = format!(
+                "IMPORT WALLET · CHECK ADDRESS\nCompare this address with the original wallet’s first receiving address.\nA different BIP39 passphrase produces a different wallet.\n\nNetwork: {network}\nBIP39 passphrase: {passphrase_state}\nGame address:\n{address}\n\nEnter: continue to wallet name · Esc: edit passphrase"
+            );
+            terminal.begin_prompt()?;
+            loop {
+                let width = crossterm::terminal::size().map(|(width, _)| usize::from(width.saturating_sub(1))).unwrap_or(79);
+                terminal.draw_with_panels(&super::network_ui::wrap_rematch_frame(&frame, width), None, None)?;
+                match terminal.prompt_key(std::time::Duration::from_millis(100))? {
+                    Some(PromptKey::Enter) => return Ok(Some(wallet)),
+                    Some(PromptKey::Back | PromptKey::Exit) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn import_wallet_name(terminal: &super::terminal::Terminal, root: &Path) -> super::engine::Result<Option<String>> {
+    const TITLE: &str = "IMPORT WALLET · SAVE\n\nWallet name (letters, numbers, - or _)";
+    let mut label = TITLE.to_owned();
+    loop {
+        let Prompt::Selected(name) = interactive_line_on(terminal, &label, false)? else { return Ok(None) };
+        match unused_wallet_path(root, &name) {
+            Ok(_) => return Ok(Some(name.to_string())),
+            Err(error) => label = format!("{TITLE}\n{error}"),
+        }
     }
 }
 
@@ -646,17 +984,23 @@ fn show_created_wallet(
     network: &str,
     wallet: &super::node::wallet::Wallet,
     protected: bool,
+    imported: bool,
 ) -> super::engine::Result<bool> {
     let identity = super::node::wallet::public_identity(network, &wallet.player)?;
     let address = identity["address"].as_str().ok_or("wallet address unavailable")?;
     let public_key = wallet.player.x_only_public_key().0;
-    let backup = if protected {
-        "Back up this wallet file and keep its password."
+    let backup = if wallet.bip39_passphrase().is_some() && protected {
+        "Keep your wallet file password and BIP39 passphrase.\nYour recovery phrase is available in the Wallet menu."
+    } else if wallet.bip39_passphrase().is_some() {
+        "Back up this wallet file and keep its BIP39 passphrase.\nYour recovery phrase is available in the Wallet menu."
+    } else if protected {
+        "Back up this wallet file and keep its password.\nYour recovery phrase is available in the Wallet menu."
     } else {
-        "Back up this wallet file. It opens without a password."
+        "Back up this wallet file. It opens without a password.\nYour recovery phrase is available in the Wallet menu."
     };
+    let heading = if imported { "Wallet imported" } else { "Wallet created" };
     let body = format!(
-        "Wallet created\n\nNetwork: {network}\nSaved to:\n{}\n\nReceiving address:\n{address}\n\nPlayer public key:\n{public_key}\n\n{backup}\n\nEnter: continue to main menu · Esc: back",
+        "{heading}\n\nNetwork: {network}\nSaved to:\n{}\n\nGame address:\n{address}\n\nPlayer public key:\n{public_key}\n\n{backup}\n\nEnter: continue to main menu · Esc: back",
         path.display()
     );
     let terminal = super::terminal::Terminal::new()?;
@@ -684,6 +1028,65 @@ fn show_created_wallet(
     }
 }
 
+fn discover_wallets(folder: &Path) -> io::Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(error) => return Err(error),
+    };
+    let mut wallets = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            wallets.extend(["wallet.wallet", "wallet.json"].map(|name| path.join(name)).into_iter().filter(|file| file.is_file()));
+        } else if kind.is_file()
+            && entry.file_name().to_str().is_some_and(|name| name.ends_with(".wallet") || name.ends_with(".wallet.json"))
+        {
+            wallets.push(path);
+        }
+    }
+    wallets.sort();
+    Ok(wallets)
+}
+
+fn choose_wallet_file(root: &Path) -> io::Result<Option<PathBuf>> {
+    let folder = root.join("wallets");
+    let wallets = discover_wallets(&folder)?;
+    if wallets.is_empty() {
+        queue_choice("Open a wallet", "No wallets found in the wallets folder.", "")?;
+        return Ok(None);
+    }
+    let terminal = super::terminal::Terminal::new()?;
+    const PAGE_SIZE: usize = 6;
+    let mut page = 0;
+    loop {
+        let start = page * PAGE_SIZE;
+        let entries = &wallets[start..(start + PAGE_SIZE).min(wallets.len())];
+        let mut body = String::new();
+        for (index, path) in entries.iter().enumerate() {
+            let name = path.strip_prefix(&folder).unwrap_or(path).to_string_lossy();
+            let name = name.replace(char::is_control, "?");
+            writeln!(body, "  {}  {name}", index + 1).map_err(io::Error::other)?;
+        }
+        if wallets.len() > PAGE_SIZE {
+            write!(body, "\nP/N: previous/next page").map_err(io::Error::other)?;
+        }
+        match queue_choice_on(&terminal, "Open a wallet", &body, "123456pn")? {
+            Some('p') => page = page.saturating_sub(1),
+            Some('n') if (page + 1) * PAGE_SIZE < wallets.len() => page += 1,
+            Some(key @ '1'..='6') => {
+                if let Some(path) = entries.get(usize::from(key as u8 - b'1')) {
+                    return Ok(Some(path.clone()));
+                }
+            }
+            Some(_) => {}
+            None => return Ok(None),
+        }
+    }
+}
+
 pub fn interactive_select_wallet(root: &Path, network: &str) -> super::engine::Result<Option<(PathBuf, super::node::wallet::Wallet)>> {
     let mut message = String::new();
     while let Some(choice) = {
@@ -691,29 +1094,34 @@ pub fn interactive_select_wallet(root: &Path, network: &str) -> super::engine::R
         choice_on(
             &terminal,
             "Wallet",
-            &format!("Network: {network}\n\n  1  Create a wallet\n  2  Open an existing wallet{message}"),
-            "12",
+            &format!("Network: {network}\n\n  1  Create a wallet\n  2  Open an existing wallet\n  3  Import wallet{message}"),
+            "123",
             "Esc/q: quit",
         )?
     } {
-        let create = choice == '1';
-        let label = if create { "New wallet name (letters, numbers, - or _)" } else { "Name of your existing wallet" };
-        let name = match interactive_line_with_options(label, false, false)? {
-            Prompt::Selected(name) => name,
-            Prompt::Back => continue,
-            Prompt::Exit => return Ok(None),
-        };
         let selected = (|| -> super::engine::Result<_> {
-            if create {
+            if choice == '1' || choice == '3' {
+                let imported = choice == '3';
                 let terminal = super::terminal::Terminal::new()?;
+                let (name, wallet) = if imported {
+                    let Some(wallet) = import_wallet(&terminal, network)? else { return Ok(None) };
+                    let Some(name) = import_wallet_name(&terminal, root)? else { return Ok(None) };
+                    (name, wallet)
+                } else {
+                    let Prompt::Selected(name) = interactive_line_on(&terminal, "New wallet name (letters, numbers, - or _)", false)?
+                    else {
+                        return Ok(None);
+                    };
+                    (name.to_string(), Wallet::generate()?)
+                };
                 let Prompt::Selected(password) =
-                    wallet_password(&terminal, "Choose a wallet password, or leave blank for no password")?
+                    wallet_password(&terminal, "Choose a wallet file password, or leave blank for no password")?
                 else {
                     return Ok(None);
                 };
-                let protected = !password.is_empty();
+                let protected = !password.trim().is_empty();
                 if protected {
-                    let mut label = "Confirm wallet password";
+                    let mut label = "Confirm wallet file password";
                     loop {
                         let Prompt::Selected(confirmation) = wallet_password(&terminal, label)? else { return Ok(None) };
                         if password == confirmation {
@@ -721,13 +1129,15 @@ pub fn interactive_select_wallet(root: &Path, network: &str) -> super::engine::R
                         }
                         label = "Wallet passwords do not match.\nConfirm wallet password";
                     }
-                    terminal.draw_with_panels("Create a wallet", Some("Encrypting and saving wallet…"), None)?;
                 }
-                let (path, wallet) = create_named_wallet(root, &name, &password)?;
+                let title = if imported { "Import wallet" } else { "Create a wallet" };
+                let status = if protected { "Encrypting and saving wallet…" } else { "Saving wallet…" };
+                terminal.draw_with_panels(title, Some(status), None)?;
+                let path = save_named_wallet(root, &name, &password, &wallet)?;
                 drop(terminal);
-                Ok(show_created_wallet(&path, network, &wallet, protected)?.then_some((path, wallet)))
+                Ok(show_created_wallet(&path, network, &wallet, protected, imported)?.then_some((path, wallet)))
             } else {
-                let path = named_wallet(root, &name)?;
+                let Some(path) = choose_wallet_file(root)? else { return Ok(None) };
                 Ok(open_wallet(&path)?.map(|wallet| (path, wallet)))
             }
         })();
@@ -739,6 +1149,59 @@ pub fn interactive_select_wallet(root: &Path, network: &str) -> super::engine::R
     }
     Ok(None)
 }
+pub fn show_recovery_phrase(wallet: &super::node::wallet::Wallet) -> io::Result<()> {
+    if !interactive_tty() {
+        return Err(io::Error::other("Recovery phrases can only be viewed in the interactive Wallet menu."));
+    }
+    let Some(phrase) = wallet.recovery_phrase() else {
+        let _ = queue_choice("Recovery phrase", "This older wallet uses a single signing key. Back up its wallet file.", "")?;
+        return Ok(());
+    };
+    let terminal = super::terminal::Terminal::new()?;
+    terminal.begin_prompt()?;
+    loop {
+        terminal.draw_with_panels(
+            "Recovery phrase\n\nKeep the recovery words and any BIP39 passphrase private.\n\n  1  Reveal recovery phrase\n\nEsc/q: back",
+            None,
+            None,
+        )?;
+        match terminal.prompt_key(std::time::Duration::from_millis(100))? {
+            Some(PromptKey::Character('1')) => break,
+            Some(PromptKey::Back | PromptKey::Exit | PromptKey::Character('q' | 'Q')) => return Ok(()),
+            _ => {}
+        }
+    }
+
+    let mut frame = zeroize::Zeroizing::new(String::from("Recovery phrase\n\n"));
+    for (index, word) in phrase.split_whitespace().enumerate() {
+        write!(&mut *frame, "{:>2}. {word:<12}{}", index + 1, if index % 3 == 2 { "\n" } else { " " }).map_err(io::Error::other)?;
+    }
+    match wallet.bip39_passphrase() {
+        Some(passphrase) => {
+            frame.push_str("\nBIP39 passphrase (inside quotes)\n\"");
+            for ch in passphrase.chars() {
+                if ch.is_control() {
+                    frame.extend(ch.escape_default());
+                } else {
+                    frame.push(ch);
+                }
+            }
+            frame.push_str("\"\n");
+        }
+        None => frame.push_str("\nBIP39 passphrase: None\n"),
+    }
+    frame.push_str("\nEsc/q: hide");
+    terminal.draw_private_frame(&frame, None)?;
+    loop {
+        if matches!(
+            terminal.prompt_key(std::time::Duration::from_millis(100))?,
+            Some(PromptKey::Back | PromptKey::Exit | PromptKey::Character('q' | 'Q'))
+        ) {
+            return terminal.draw_with_panels("Wallet", None, None);
+        }
+    }
+}
+
 pub fn action_key(key: PromptKey) -> Option<Prompt<Action>> {
     match key {
         PromptKey::Character('1') => Some(Prompt::Selected(Action::Host)),
@@ -822,6 +1285,7 @@ fn navigation_key(page: &mut MenuPage, key: PromptKey) -> Option<Prompt<Action>>
         (MenuPage::Wallet, PromptKey::Character('2')) => Action::Queues,
         (MenuPage::Wallet, PromptKey::Character('3')) => Action::Consolidate,
         (MenuPage::Wallet, PromptKey::Character('4')) => Action::Resume,
+        (MenuPage::Wallet, PromptKey::Character('5')) => Action::ShowRecoveryPhrase,
         (MenuPage::Settings, PromptKey::Character('1')) => Action::ConfigureFee,
         (MenuPage::Settings, PromptKey::Character('2')) => Action::ConfigureAutoAccept,
         (MenuPage::Settings, PromptKey::Character('3')) => Action::ConfigurePlayback,
@@ -838,22 +1302,27 @@ fn identity_frame(player: Option<&MenuIdentity>, details: bool) -> String {
     };
     let queue_summary = super::node::queue_service::Service::wallet_summary(&player.network, &player.public_key);
     let queue_balance = queue_summary.map_or(0, |(_, balance)| balance);
-    let (total, available) = match player.balance.lock() {
-        Ok(state) => {
-            let available = super::node::reservations::reserved()
-                .map(|reserved| balance_text(&state, &reserved, 0))
-                .unwrap_or_else(|_| "Unavailable".into());
-            (balance_text(&state, &[], queue_balance), available)
+    let reserved = super::node::reservations::reserved().ok();
+    let (other_total, other_spendable, discovery) = match player.other_balance.lock().as_deref() {
+        Ok(OtherAddressBalance::Known(balance)) => {
+            (balance_amount(balance, None), reserved.as_deref().and_then(|reserved| balance_amount(balance, Some(reserved))), "")
         }
-        Err(_) => ("Unavailable".into(), "Unavailable".into()),
+        Ok(OtherAddressBalance::NotApplicable) => (Some(0), Some(0), ""),
+        Ok(OtherAddressBalance::Scanning) => (Some(0), Some(0), " · Scanning other addresses"),
+        _ => (Some(0), Some(0), " · Other addresses unavailable"),
+    };
+    let (total, spendable, game_funds) = match player.balance.lock() {
+        Ok(state) => {
+            let for_unreserved = |extra| {
+                reserved.as_deref().map_or_else(|| "Unavailable".into(), |reserved| balance_text(&state, Some(reserved), extra))
+            };
+            let total = balance_text(&state, None, other_total.and_then(|amount| queue_balance.checked_add(amount)));
+            (total, for_unreserved(other_spendable), for_unreserved(Some(0)))
+        }
+        Err(_) => ("Unavailable".into(), "Unavailable".into(), "Unavailable".into()),
     };
     let queues = queue_summary
-        .map(|(count, balance)| {
-            format!(
-                "Reusable queues: {count} sets · {} KAS\nQueue balances exclude wager funds held in a running game.\n",
-                format_kas(balance)
-            )
-        })
+        .map(|(count, balance)| format!("Reusable queues: {count} sets · {} KAS\n", format_kas(balance)))
         .unwrap_or_default();
     let width = crossterm::terminal::size().map(|(w, _)| w.saturating_sub(1) as usize).unwrap_or(79).max(1);
     let address = player
@@ -865,11 +1334,19 @@ fn identity_frame(player: Option<&MenuIdentity>, details: bool) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     let header = format!(
-        "Wallet: {} · {}\nWallet address:\n{address}\nTotal balance: {total}\nAvailable: {available}\n{queues}",
+        "Wallet: {} · {}\nGame address:\n{address}\nTotal balance: {total}{discovery}\nSpendable: {spendable}\nGame funds: {game_funds}\n{queues}",
         player.wallet_name, player.network
     );
     if details {
-        format!("{header}Available excludes coins reserved for pending transactions.\n\nPlayer public key:\n{}\n", player.public_key)
+        let other = other_total
+            .filter(|&amount| amount > 0)
+            .map(|amount| format!("Other receive and change addresses: {} KAS\n", format_kas(amount)))
+            .unwrap_or_default();
+        let queue_note = if queue_summary.is_some() { "Queue balances exclude wagers held in running games.\n" } else { "" };
+        format!(
+            "{header}{other}{queue_note}Spendable includes coins on discovered addresses.\nGame funds are spendable coins at your game address.\n\nPlayer public key:\n{}\n",
+            player.public_key
+        )
     } else {
         header
     }
@@ -886,7 +1363,7 @@ fn navigation_frame(page: MenuPage, player: Option<&MenuIdentity>, settings: Gam
     match page {
         MenuPage::Main => menu_frame(player, settings, broadcast_nodes),
         MenuPage::Wallet => format!(
-            "Wallet\n\n{}\n  1  Send KAS\n  2  Reusable queues\n  3  Consolidate available wallet coins\n  4  Game status / fee budget\n\nNumber: choose (no Enter) · Esc/q: back",
+            "Wallet\n\n{}\n  1  Send KAS\n  2  Reusable queues\n  3  Consolidate available wallet coins\n  4  Game status / fee budget\n  5  Show recovery phrase\n\nNumber: choose (no Enter) · Esc/q: back",
             identity_frame(player, true)
         ),
         MenuPage::Settings => format!(
@@ -1232,34 +1709,26 @@ pub fn interactive_code() -> io::Result<Prompt<String>> {
     }
 }
 fn interactive_line(label: &str) -> io::Result<Prompt<String>> {
-    Ok(match interactive_line_with_options(label, true, false)? {
+    Ok(match interactive_line_with_options(label, true)? {
         Prompt::Selected(value) => Prompt::Selected(value.to_string()),
         Prompt::Back => Prompt::Back,
         Prompt::Exit => Prompt::Exit,
     })
 }
-fn interactive_line_with_options(label: &str, q_cancels: bool, secret: bool) -> io::Result<Prompt<zeroize::Zeroizing<String>>> {
+fn interactive_line_with_options(label: &str, q_cancels: bool) -> io::Result<Prompt<zeroize::Zeroizing<String>>> {
     let terminal = super::terminal::Terminal::new()?;
-    interactive_line_on(&terminal, label, q_cancels, secret)
+    interactive_line_on(&terminal, label, q_cancels)
 }
 fn interactive_line_on(
     terminal: &super::terminal::Terminal,
     label: &str,
     q_cancels: bool,
-    secret: bool,
 ) -> io::Result<Prompt<zeroize::Zeroizing<String>>> {
     terminal.begin_prompt()?;
     let mut draft = zeroize::Zeroizing::new(String::new());
     let prefix = if label.starts_with("GAME CODE") { "CODE: " } else { "" };
     loop {
-        let mask;
-        let visible = if secret {
-            mask = "*".repeat(draft.chars().count());
-            mask.as_str()
-        } else {
-            draft.as_str()
-        };
-        terminal.draw_with_panels(&format!("{label}\n{prefix}{visible}▏\n\nEnter: continue · Esc: back"), None, None)?;
+        terminal.draw_with_panels(&format!("{label}\n{prefix}{}▏\n\nEnter: continue · Esc: back", draft.as_str()), None, None)?;
         match terminal.prompt_text_key(std::time::Duration::from_millis(100))? {
             Some(PromptKey::Back) => return Ok(Prompt::Back),
             Some(PromptKey::Exit) => return Ok(Prompt::Exit),
@@ -1267,7 +1736,7 @@ fn interactive_line_on(
                 return Ok(if q_cancels && draft.trim().eq_ignore_ascii_case("q") {
                     Prompt::Back
                 } else {
-                    if secret { Prompt::Selected(draft) } else { Prompt::Selected(zeroize::Zeroizing::new(draft.trim().to_string())) }
+                    Prompt::Selected(zeroize::Zeroizing::new(draft.trim().to_string()))
                 });
             }
             Some(PromptKey::Backspace) => {
@@ -1391,10 +1860,89 @@ mod tests {
     }
 
     #[test]
+    fn wallet_import_explains_the_25th_word_and_password_visibility() {
+        use super::*;
+        let mut draft = RecoveryDraft::default();
+        draft.insert("abandon ");
+        let recovery = recovery_frame(&draft, 79, true);
+        assert!(recovery.contains("“25th word” (BIP39 passphrase) on the next screen"));
+        assert!(recovery.contains("01 ✓") && recovery.contains("[02 ·]"));
+        assert!(recovery.contains("abandon"));
+        assert!(!recovery_frame(&draft, 79, false).contains("abandon"));
+        draft.insert("aba");
+        assert_eq!(draft.invalid_word(true), None);
+        assert_eq!(draft.invalid_word(false), Some(2));
+        draft.insert("zz");
+        assert_eq!(draft.invalid_word(true), Some(2));
+
+        let sample = "caf\u{e9} word";
+        let visible = password_frame("Passphrase", sample, true, 79);
+        assert!(visible.contains(sample));
+        assert!(visible.contains("hide input"));
+        let masked = password_frame("Passphrase", sample, false, 79);
+        assert!(!masked.contains(sample));
+        assert!(masked.contains("*********") && masked.contains("show input"));
+        let narrow = password_frame("Passphrase", sample, true, 5);
+        assert!(narrow.contains("word▏"));
+    }
+
+    #[test]
+    fn wallet_import_multiline_paste_can_be_corrected_without_reentry() {
+        use super::*;
+        let original = Wallet::generate().unwrap();
+        let phrase = original.recovery_phrase().unwrap();
+        let split = phrase.rfind(' ').unwrap();
+        let mut draft = RecoveryDraft::default();
+        draft.insert("  ");
+        draft.insert(&phrase[..split].replace(' ', "\r\n"));
+        draft.insert("\r\n\t");
+        let before_last_word = draft.cursor;
+        draft.insert("invalidword");
+        let error = Wallet::parse_recovery_phrase(&draft.text).err().unwrap().to_string();
+        assert!(error.contains("Word 24"));
+        assert!(!error.contains("invalidword"));
+        assert!(!draft.input_line(60, false).contains("invalidword"));
+        while draft.cursor > before_last_word {
+            draft.backspace();
+        }
+        draft.insert(&phrase[split + 1..]);
+        let first_word = phrase.find(' ').unwrap();
+        while draft.cursor > first_word {
+            draft.left();
+        }
+        draft.left();
+        draft.insert("x");
+        assert!(Wallet::parse_recovery_phrase(&draft.text).is_err());
+        draft.backspace();
+        draft.right();
+        let restored = Wallet::import_mnemonic(Wallet::parse_recovery_phrase(&draft.text).unwrap(), "").unwrap();
+        assert_eq!(restored.player, original.player);
+    }
+
+    #[test]
+    fn wallet_discovery_lists_supported_filenames_in_the_wallet_folder() {
+        use super::*;
+        let directory = tempfile::tempdir().unwrap();
+        let folder = directory.path().join("wallets");
+        assert!(discover_wallets(&folder).unwrap().is_empty());
+        std::fs::create_dir_all(folder.join("alice")).unwrap();
+        std::fs::create_dir_all(folder.join("bob")).unwrap();
+        let expected = [folder.join("alice/wallet.wallet"), folder.join("bob/wallet.json"), folder.join("carol.wallet")];
+        for path in &expected {
+            std::fs::write(path, []).unwrap();
+        }
+        std::fs::write(folder.join("notes.json"), []).unwrap();
+        std::fs::write(directory.path().join("outside.wallet.json"), []).unwrap();
+        assert_eq!(discover_wallets(&folder).unwrap(), expected);
+        assert_eq!(named_wallet(directory.path(), "carol").unwrap(), expected[2]);
+    }
+
+    #[test]
     fn blank_wallet_password_creates_a_wallet_that_opens_without_one() {
         use super::*;
         let directory = tempfile::tempdir().unwrap();
-        let (path, created) = create_named_wallet(directory.path(), "no-password", "").unwrap();
+        let created = Wallet::generate().unwrap();
+        let path = save_named_wallet(directory.path(), "no-password", "", &created).unwrap();
         let reopened = open_wallet(&path).unwrap().unwrap();
         assert_eq!(created.player.x_only_public_key(), reopened.player.x_only_public_key());
     }
@@ -1407,25 +1955,29 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         let password = "a memorable test password";
-        let (path, wallet) = create_named_wallet(root, "player-1", password).unwrap();
-        assert_eq!(path, root.join("wallets/player-1/wallet.json"));
+        let wallet = Wallet::generate().unwrap();
+        let path = save_named_wallet(root, "player-1", password, &wallet).unwrap();
+        assert_eq!(path, root.join("wallets/player-1/wallet.wallet"));
         let player = wallet.player.x_only_public_key().0;
         assert!(Wallet::load(&path).err().unwrap().is::<crate::node::wallet::PasswordRequired>());
-        assert!(create_named_wallet(root, "player-1", password).is_err());
+        assert!(save_named_wallet(root, "player-1", password, &wallet).is_err());
         assert_eq!(
             Wallet::load_with_password(&named_wallet(root, "player-1").unwrap(), Some(password)).unwrap().player.x_only_public_key().0,
             player
         );
         assert!(Wallet::load_with_password(&path, Some("wrong password")).err().unwrap().is::<WalletAuthenticationFailed>());
-        let mut encrypted: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert!(encrypted.get("player_key").is_none());
-        let byte = encrypted["ciphertext"][0].as_u64().unwrap();
-        encrypted["ciphertext"][0] = (byte ^ 1).into();
-        std::fs::write(&path, serde_json::to_vec(&encrypted).unwrap()).unwrap();
-        assert!(Wallet::load_with_password(&path, Some(password)).err().unwrap().is::<WalletAuthenticationFailed>());
+        let mut encrypted = std::fs::read(&path).unwrap();
+        assert!(
+            !encrypted
+                .windows(wallet.recovery_phrase().unwrap().len())
+                .any(|bytes| bytes == wallet.recovery_phrase().unwrap().as_bytes())
+        );
+        encrypted.truncate(10);
+        std::fs::write(&path, encrypted).unwrap();
+        assert!(Wallet::load_with_password(&path, Some(password)).is_err());
         std::fs::write(root.join("legacy.wallet.json"), "existing wallet").unwrap();
-        assert!(create_named_wallet(root, "legacy", password).is_err());
-        assert!(create_named_wallet(root, "../outside", password).is_err());
+        assert!(save_named_wallet(root, "legacy", password, &wallet).is_err());
+        assert!(save_named_wallet(root, "../outside", password, &wallet).is_err());
     }
 
     use super::{GameSettings, GameSpeed};
@@ -1813,20 +2365,22 @@ mod tests {
             address: address.into(),
             network: "mainnet".into(),
             balance: std::sync::Arc::new(std::sync::Mutex::new(super::Balance::Loading)),
+            other_balance: std::sync::Arc::new(std::sync::Mutex::new(super::OtherAddressBalance::NotApplicable)),
         };
         let main = super::menu_frame(Some(&player), GameSettings::default(), 8);
         assert!(main.contains("Wallet: alice · mainnet"));
         assert!(main.contains("Total balance: Loading..."));
         assert!(main.contains(address) && !main.contains("public-key"));
         let frame = super::navigation_frame(super::MenuPage::Wallet, Some(&player), GameSettings::default(), 8);
-        assert!(frame.contains(&format!("Wallet address:\n{address}")));
+        assert!(frame.contains(&format!("Game address:\n{address}")));
         assert!(frame.contains("Player public key:\npublic-key"));
         assert!(frame.contains("Total balance: Loading..."));
-        assert!(frame.contains("Available: Loading..."));
+        assert!(frame.contains("Spendable: Loading..."));
+        assert!(frame.contains("Game funds: Loading..."));
         assert!(main.contains("1  Host") && main.contains("2  Join"));
     }
     #[test]
-    fn total_balance_includes_reusable_queues_and_available_excludes_reservations() {
+    fn wallet_balances_distinguish_spendable_coins_from_game_funds() {
         use kaspa_consensus_core::{
             Hash,
             tx::{TransactionOutpoint, UtxoEntry},
@@ -1837,10 +2391,31 @@ mod tests {
         };
         let first = coin(1, 200_000_000);
         let second = coin(2, 125_000_001);
-        let coins = super::Balance::Coins(vec![first.clone(), second]);
-        assert_eq!(super::balance_text(&coins, &[], 400_000_000), "7.25000001 KAS");
-        assert_eq!(super::balance_text(&coins, &[first.outpoint], 0), "1.25000001 KAS");
-        assert_eq!(super::balance_text(&super::Balance::Unavailable, &[], 400_000_000), "Unavailable");
+        let coins = super::Balance::Coins { coins: vec![first.clone(), second], daa: Some(120), coinbase_maturity: 100 };
+        assert_eq!(super::balance_text(&coins, None, Some(400_000_000)), "7.25000001 KAS");
+        assert_eq!(super::balance_text(&coins, Some(&[first.outpoint]), Some(0)), "1.25000001 KAS");
+        assert_eq!(super::balance_text(&super::Balance::Unavailable, None, Some(400_000_000)), "Unavailable");
+        let mut immature = coin(4, 300_000_000);
+        immature.utxo.is_coinbase = true;
+        immature.utxo.block_daa_score = 100;
+        let discovered = super::Balance::Coins { coins: vec![coin(3, 400_000_000), immature], daa: Some(120), coinbase_maturity: 100 };
+        assert_eq!(super::balance_amount(&discovered, Some(&[coin(3, 0).outpoint])), Some(0));
+        let player = super::MenuIdentity {
+            wallet_name: "test".into(),
+            public_key: "test".into(),
+            address: "fixed".into(),
+            network: "testnet-10".into(),
+            balance: std::sync::Arc::new(std::sync::Mutex::new(coins)),
+            other_balance: std::sync::Arc::new(std::sync::Mutex::new(super::OtherAddressBalance::Known(discovered))),
+        };
+        let frame = super::identity_frame(Some(&player), true);
+        assert!(frame.contains("Total balance: 10.25000001 KAS"));
+        assert!(frame.contains("Spendable: 7.25000001 KAS"));
+        assert!(frame.contains("Game funds: 3.25000001 KAS"));
+        let main = super::menu_frame(Some(&player), GameSettings::default(), 8);
+        assert!(main.contains("Spendable: 7.25000001 KAS"));
+        assert!(main.contains("Game funds: 3.25000001 KAS"));
+        assert!(frame.contains("Other receive and change addresses: 7 KAS"));
     }
     #[test]
     fn fee_menu_selects_policy_and_allows_cancellation() {

@@ -28,6 +28,10 @@ Compare a node we can instrument with public nodes on mainnet and Testnet-10. Se
 
 Time the accepted-chain fetch and local replay separately. For each fetch, record the node, response size, block and transaction counts, and any extra RPC after a reorg.
 
+### Verify Pong wallet files in Kaspa NG
+
+Open a new Pong wallet in Kaspa NG and verify the receiving address and recovery phrase agree. Investigate a migration for released single-key wallets that preserves their signing key, receiving address, and access to funded queues and games. [Rusty Kaspa Wallet API](https://kaspa.aspectron.org/wallets/wallet-api/index.html)
+
 ## Ideas to investigate
 
 ### Fetch accepted-chain data just before the notification
@@ -72,7 +76,7 @@ This paternalism imposed by the client, while having its merit, is definitely no
 
 Implementing this without harming something is difficult because lanes get clogged up quickly. [More lanes and a smaller Court](#more-lanes-and-a-smaller-court) would help absorb bursts, but every extra output adds funding and storage costs. The tradeoffs do not seem to be worth it barring a prominent optimization.
 
-Sustaining a high pace game with this limitation, without the fees skyrocketing, likely needs changes in both Argent and Kaspa. [Sharing the Lane template](#carry-one-template-for-several-inputs) would keep each extra input from carrying another copy of the code. [P2MR or reliable same-block composition](#reveal-only-the-covenant-branch-being-used) could make routine spends smaller or let setup and complex actions fit into several transactions without a separate wait for each one.
+Sustaining a high pace game with this limitation, without the fees skyrocketing, likely needs changes in both Argent and Kaspa. [Sharing the Lane template](#carry-one-template-for-several-inputs) would keep each extra input from carrying another copy of the code. [P2MR](#reveal-only-the-covenant-branch-being-used) or [same-block composition](#kaspa-change-worth-pursuing-compose-dependent-spends-in-one-block) could make routine spends smaller or let setup and complex actions fit into several transactions without a separate wait for each one.
 
 [DAA expiry](#give-transactions-a-daa-expiry) could let a contact resolve a closed bank of moves while another bank takes new presses. Compare a limited trial with batching on mainnet, including what players feel, how often contacts wait, and what a match costs.
 
@@ -139,7 +143,11 @@ The covenant can say when a spend becomes eligible. An expiry would also give it
 
 Pay to Merkle Root (P2MR) lets an output commit to a tree of scripts. A spend shows its chosen script and a proof that it belongs to the tree. A routine contact could carry the resolve code by itself, and a lane move could leave restoration code out. That gives us room to add specialized actions without ordinary transactions carrying every branch and running up transient mass. Measure the savings where transaction size actually sets the fee. [Kaspa P2MR proposal](https://github.com/kaspanet/kips/pull/37)
 
-A covenant could approximate this in two steps. The first verifies the branch and creates an output restricted to that action. The second spends it and executes the branch. If Kaspa allows the parent and child to be **accepted in the same block**, the second step could avoid a separate acceptance wait. Check how the pair is relayed, whether the child's timing checks work, and what happens if the selector lands by itself. Compare the total cost and delay of both transactions. [Kaspa transaction ordering](https://github.com/kaspanet/kips/blob/master/kip-0015.md)
+#### Kaspa change worth pursuing: compose dependent spends in one block
+
+A two-transaction covenant can approximate P2MR's branch selection. The parent verifies the branch and creates an output restricted to that action. The child spends that output and executes the branch. Reliable same-block composition in Kaspa would let a client submit both together for inclusion in one mined block, with the parent processed before the child. This could save a separate acceptance wait when splitting the action across transactions.
+
+Check submission, mempool relay, block building, and acceptance separately. Measure inclusion in one mined block separately from acceptance by one block. Compare the pair's total cost and delay with a single spend, check the child's timing rules, and handle the parent landing alone or a reorg. The same support could help staged queue setup. [Kaspa transaction ordering](https://github.com/kaspanet/kips/blob/master/kip-0015.md)
 
 ### Carry one template for several inputs
 

@@ -1258,7 +1258,8 @@ pub async fn consolidate(c: &Config, wallet: Option<&Wallet>, connection: &node:
         screen.begin_prompt()?;
     }
     draw("Checking available wallet coins and idle queues…\n\nEsc/q: back")?;
-    let service = service(c, wallet, connection)?;
+    let wallet = wallet.ok_or("select a wallet first")?;
+    let service = service(c, Some(wallet), connection)?;
     let started = Instant::now();
     let view = loop {
         if cancelled()? {
@@ -1295,9 +1296,19 @@ pub async fn consolidate(c: &Config, wallet: Option<&Wallet>, connection: &node:
             _ => return Ok(()),
         }
     };
-    draw("Preparing consolidation and calculating the total fee…")?;
+    draw("Preparing consolidation and calculating the total fee…\n\nEsc/q: back")?;
     let mut steps = Vec::new();
-    let mut coins = consolidation::ordinary_coins(&service).await?;
+    let funding = consolidation::ordinary_coins(&service, wallet);
+    tokio::pin!(funding);
+    let mut coins = loop {
+        if cancelled()? {
+            return Ok(());
+        }
+        tokio::select! {
+            result = &mut funding => break result?,
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    };
     let ordinary_count = coins.len();
     let closed_count = if include_queues { sets.len() } else { 0 };
     if include_queues {
@@ -1310,21 +1321,22 @@ pub async fn consolidate(c: &Config, wallet: Option<&Wallet>, connection: &node:
             steps.push((quote, closes));
         }
     }
-    if coins.len() >= 2 {
-        steps.push((consolidation::quote_merge(&service, coins).await?, vec![]));
+    let receiving = p2pk(&pubkey(&owner));
+    if coins.len() >= 2 || coins.first().is_some_and(|coin| coin.utxo.script_public_key != receiving) {
+        steps.push((consolidation::quote_merge(&service, wallet, coins)?, vec![]));
     }
     let Some((last, _)) = steps.last() else {
-        return complete("NOTHING TO CONSOLIDATE", "Fewer than two mature, unreserved ordinary wallet outputs.");
+        return complete("NOTHING TO CONSOLIDATE", "No mature, unreserved coins to move from other addresses or combine.");
     };
     let returned = last.transaction.outputs[0].value;
     let fee = steps.iter().try_fold(0u64, |total, (quote, _)| total.checked_add(quote.fee)).ok_or("consolidation fee overflow")?;
     let inputs = if include_queues {
         format!("Close {closed_count} idle queue set(s) and combine the proceeds with {ordinary_count} ordinary wallet output(s).")
     } else {
-        format!("Combine {ordinary_count} ordinary wallet outputs into one.")
+        format!("Move {ordinary_count} ordinary wallet output(s) into one output at your game address.")
     };
     let body = format!(
-        "{inputs}\n\nTransactions: {}\nTotal network fee: {} KAS\nReturn to wallet: {} KAS",
+        "{inputs}\n\nTransactions: {}\nTotal network fee: {} KAS\nReturn to game address: {} KAS",
         steps.len(),
         menu::format_kas(fee),
         menu::format_kas(returned),

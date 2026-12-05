@@ -4,10 +4,10 @@ use argent_runtime::{EntryCall, TxContext, args};
 use kaspa_consensus_core::tx::{Transaction, TransactionOutpoint};
 use secp256k1::Keypair;
 
-pub async fn ordinary_coins(service: &Service) -> Result<Vec<Funding>> {
+pub async fn ordinary_coins(service: &Service, wallet: &Wallet) -> Result<Vec<Funding>> {
     let node = service.node().await?;
     let reserved = node::reservations::reserved()?;
-    node.funding_candidates(&pubkey(&service.player()), 1, service.config().coinbase_maturity_daa, &reserved).await
+    node::wallet::wallet_funding(&node, service.config(), wallet, &reserved).await
 }
 
 pub fn closure_output(tx: &Transaction) -> Funding {
@@ -18,28 +18,16 @@ pub fn closure_output(tx: &Transaction) -> Funding {
     }
 }
 
-pub async fn quote_merge(service: &Service, coins: Vec<Funding>) -> Result<Quote<()>> {
-    let config = service.config().clone();
-    let owner = service.player();
+pub fn quote_merge(service: &Service, wallet: &Wallet, coins: Vec<Funding>) -> Result<Quote<()>> {
     let claim = node::reservations::Claim::inputs(coins.iter().map(|coin| coin.outpoint).collect())?;
-    let (transaction, inputs, fee) =
-        tokio::task::spawn_blocking(move || price_merge(&config, &owner, &coins).map_err(|error| error.to_string()))
-            .await?
-            .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
+    let (transaction, inputs, fee) = price_merge(service.config(), wallet, coins)?;
     Ok(Quote { transaction, inputs, data: (), fee, claim })
 }
 
-fn price_merge(config: &Config, owner: &Keypair, coins: &[Funding]) -> Result<(Transaction, Vec<UtxoEntry>, u64)> {
-    let artifact = reusable::artifact()?;
-    let builder = argent_runtime::TxBuilder::new(&artifact)?;
-    let (transaction, (), chosen, fee) = node::queue_sets::funded_transaction(config, coins, |selected, fee| {
-        if selected.len() != coins.len() {
-            return Err("manual consolidation requires all reviewed inputs".into());
-        }
-        let ctx = reusable::fund(TxContext::new(), selected, owner, fee)?;
-        Ok((build(&builder, &ctx)?, ()))
-    })?;
-    Ok((transaction, chosen.into_iter().map(|coin| coin.utxo).collect(), fee))
+fn price_merge(config: &Config, wallet: &Wallet, mut coins: Vec<Funding>) -> Result<(Transaction, Vec<UtxoEntry>, u64)> {
+    coins.sort_by_key(|coin| std::cmp::Reverse(coin.utxo.amount));
+    let (transaction, fee) = node::wallet::consolidate_wallet_coins(config, wallet, &coins)?;
+    Ok((transaction, coins.into_iter().map(|coin| coin.utxo).collect(), fee))
 }
 
 /// Each independent Bank.close signs its own pool. A single owner output pays
@@ -75,10 +63,10 @@ pub fn close_group(b: &argent_runtime::TxBuilder<'_>, sets: &[Set], owner: &Keyp
 #[cfg(test)]
 mod tests {
     use super::*;
-    use secp256k1::{Secp256k1, SecretKey};
     #[test]
     fn explicit_closure_consolidates_two_idle_sets_and_rejects_active_or_duplicate_sets() {
-        let owner = Keypair::from_secret_key(&Secp256k1::new(), &SecretKey::from_slice(&[53; 32]).unwrap());
+        let owner_wallet = Wallet::generate().unwrap();
+        let owner = owner_wallet.player;
         let artifact = reusable::artifact().unwrap();
         let b = argent_runtime::TxBuilder::new(&artifact).unwrap();
         let make = |n| {
@@ -102,14 +90,14 @@ mod tests {
             argent_runtime::execute_input_with_covenants(&tx, sources.clone(), input).unwrap();
         }
         let closed = closure_output(&tx);
-        let wallet = Funding {
+        let primary = Funding {
             outpoint: TransactionOutpoint::new(Hash::from_bytes([56; 32]), 0),
             utxo: UtxoEntry::new(2_000_000_000, p2pk(&pubkey(&owner)), 100, false, None),
         };
-        let (merge, entries, fee) = price_merge(&Config::default(), &owner, &[closed.clone(), wallet.clone()]).unwrap();
+        let (merge, entries, fee) = price_merge(&Config::default(), &owner_wallet, vec![closed.clone(), primary.clone()]).unwrap();
         assert_eq!(merge.outputs.len(), 1);
-        assert_eq!(merge.outputs[0].value + fee, closed.utxo.amount + wallet.utxo.amount);
-        assert_eq!(merge.inputs[0].previous_outpoint, wallet.outpoint);
+        assert_eq!(merge.outputs[0].value + fee, closed.utxo.amount + primary.utxo.amount);
+        assert_eq!(merge.inputs[0].previous_outpoint, primary.outpoint);
         assert_eq!(merge.inputs[1].previous_outpoint, closed.outpoint);
         let mut accepted = entries;
         accepted[1].block_daa_score = 200;

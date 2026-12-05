@@ -10,7 +10,7 @@ autotests = false
 
 [features]
 default = ["node"]
-node = ["dep:async-channel", "dep:kaspa-notify", "dep:kaspa-grpc-client", "dep:kaspa-wrpc-client", "dep:kaspa-rpc-core", "dep:kaspa-addresses", "dep:tokio", "dep:crossterm", "dep:getrandom", "dep:ring", "dep:zeroize", "dep:url"]
+node = ["dep:async-channel", "dep:kaspa-notify", "dep:kaspa-grpc-client", "dep:kaspa-wrpc-client", "dep:kaspa-rpc-core", "dep:kaspa-addresses", "dep:tokio", "dep:crossterm", "dep:getrandom", "dep:zeroize", "dep:url", "dep:borsh", "dep:futures", "dep:kaspa-bip32", "dep:kaspa-wallet-core", "dep:unicode-normalization"]
 tooling = ["dep:argent"]
 
 [dependencies]
@@ -25,7 +25,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 getrandom = { version = "0.2", optional = true }
-ring = { version = "0.17", optional = true }
 zeroize = { version = "1", optional = true }
 async-channel = { version = "2", optional = true }
 url = { version = "2.5.4", optional = true }
@@ -36,6 +35,11 @@ kaspa-grpc-client = { version = "=2.1.0", optional = true }
 kaspa-wrpc-client = { version = "=2.1.0", optional = true }
 kaspa-rpc-core = { version = "=2.1.0", optional = true }
 kaspa-addresses = { version = "=2.1.0", optional = true }
+borsh = { version = "1", optional = true }
+futures = { version = "0.3", optional = true }
+kaspa-bip32 = { version = "=2.1.0", optional = true }
+kaspa-wallet-core = { version = "=2.1.0", optional = true }
+unicode-normalization = { version = "0.1", optional = true }
 
 [[bin]]
 name = "pong"

@@ -70,6 +70,28 @@ pub enum PromptKey {
     Exit,
 }
 
+pub(crate) enum PasswordInput {
+    Key(PromptKey),
+    ToggleVisibility,
+}
+
+pub(crate) enum RecoveryInput {
+    Key(PromptKey),
+    Paste(zeroize::Zeroizing<String>),
+    Clear,
+    ToggleVisibility,
+}
+
+/// Restores normal paste handling as soon as the recovery editor closes.
+pub(crate) struct RecoveryPasteMode;
+
+impl Drop for RecoveryPasteMode {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        let _ = execute!(io::stdout(), event::DisableBracketedPaste);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GameplayCommand {
     Up,
@@ -260,7 +282,7 @@ impl ScreenFrame {
                 });
             code_block = code_start || code_continuation;
             let identifier_label = match text.trim() {
-                "Wallet address:" | "Receiving address:" => Some(RowStyle::Address),
+                "Wallet address:" | "Game address:" => Some(RowStyle::Address),
                 "Player public key:" => Some(RowStyle::PublicKey),
                 _ => None,
             };
@@ -317,6 +339,7 @@ impl ScreenFrame {
                 "LEAVE MATCH?",
                 "GAME STATUS",
                 "QUEUE RECOVERY",
+                "IMPORT WALLET · ",
                 "Queue balance:",
                 "Wager backing:",
                 "Recoverable buffer:",
@@ -427,6 +450,74 @@ impl Terminal {
         }
         Ok(keys)
     }
+    pub(crate) fn begin_recovery_prompt(&self) -> io::Result<RecoveryPasteMode> {
+        self.begin_prompt()?;
+        // The Windows console reader delivers pasted text as keyboard events.
+        #[cfg(unix)]
+        execute!(io::stdout(), event::EnableBracketedPaste)?;
+        Ok(RecoveryPasteMode)
+    }
+
+    fn visibility_key(key: KeyEvent, keys: &mut PromptKeyFilter) -> Option<bool> {
+        if key.code == KeyCode::F(2) || (matches!(key.code, KeyCode::Char('h' | 'H')) && key.modifiers == KeyModifiers::ALT) {
+            let fresh = keys.observe(key, Instant::now());
+            Some(key.kind == KeyEventKind::Press && (fresh || !keys.releases))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn recovery_input(&self, timeout: Duration) -> io::Result<Vec<RecoveryInput>> {
+        let mut input = Vec::new();
+        if !event::poll(timeout)? {
+            return Ok(input);
+        }
+        for _ in 0..512 {
+            match event::read()? {
+                Event::Paste(text) => input.push(RecoveryInput::Paste(zeroize::Zeroizing::new(text))),
+                Event::Key(mut key) => {
+                    let mut keys = PROMPT_KEYS.lock().unwrap_or_else(|error| error.into_inner());
+                    if let Some(toggle) = Self::visibility_key(key, &mut keys) {
+                        if toggle {
+                            input.push(RecoveryInput::ToggleVisibility);
+                        }
+                    } else {
+                        let clear = key.code == KeyCode::Char('u') && key.modifiers.contains(KeyModifiers::CONTROL);
+                        if clear {
+                            key.modifiers = KeyModifiers::NONE;
+                        }
+                        let tab = key.code == KeyCode::Tab;
+                        if tab {
+                            keys.observe(key, Instant::now());
+                            if key.kind != KeyEventKind::Release {
+                                input.push(RecoveryInput::Key(PromptKey::Character(' ')));
+                            }
+                        } else if let Some(key) = keys.filter(key, Instant::now(), true) {
+                            input.push(if clear { RecoveryInput::Clear } else { RecoveryInput::Key(key) });
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if !event::poll(Duration::ZERO)? {
+                break;
+            }
+        }
+        Ok(input)
+    }
+
+    pub(crate) fn password_input(&self, timeout: Duration) -> io::Result<Option<PasswordInput>> {
+        if !event::poll(timeout)? {
+            return Ok(None);
+        }
+        let Event::Key(key) = event::read()? else { return Ok(None) };
+        let mut keys = PROMPT_KEYS.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(toggle) = Self::visibility_key(key, &mut keys) {
+            return Ok(toggle.then_some(PasswordInput::ToggleVisibility));
+        }
+        Ok(keys.filter(key, Instant::now(), true).map(PasswordInput::Key))
+    }
+
     fn read_prompt_key(&self, timeout: Duration, text: bool) -> io::Result<Option<PromptKey>> {
         if !self.raw {
             return Err(io::Error::other("interactive prompts require terminal stdin"));
@@ -594,6 +685,18 @@ impl Terminal {
         }
         Ok(())
     }
+    pub(crate) fn draw_private_frame(&self, frame: &str, notice: Option<&str>) -> io::Result<()> {
+        use zeroize::Zeroize;
+        let result = self.draw_with_panels(frame, None, notice);
+        let mut screen = SCREEN.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mut previous) = screen.previous_frame.take() {
+            for row in &mut previous.rows {
+                row.text.zeroize();
+            }
+        }
+        result
+    }
+
     pub fn is_screen(&self) -> bool {
         self.screen.is_some()
     }

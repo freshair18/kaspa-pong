@@ -684,11 +684,7 @@ impl Node {
         })?;
         let daa = info.virtual_daa_score;
         found.retain(|f| {
-            !reserved.contains(&f.outpoint)
-                && f.utxo.amount >= minimum
-                && f.utxo.covenant_id.is_none()
-                && f.utxo.block_daa_score != u64::MAX
-                && (!f.utxo.is_coinbase || daa >= f.utxo.block_daa_score.saturating_add(maturity))
+            !reserved.contains(&f.outpoint) && f.utxo.amount >= minimum && super::wallet::mature_wallet_coin(f, Some(daa), maturity)
         });
         found.sort_by_key(|f| f.utxo.amount);
         Ok(found)

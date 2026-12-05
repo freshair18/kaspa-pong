@@ -83,7 +83,7 @@ struct Options {
     /// Explicit local wallet file containing the player key.
     #[arg(long)]
     wallet: Option<PathBuf>,
-    /// Explicit wallet name: wallets/NAME/wallet.json (or existing NAME.wallet.json).
+    /// Explicit wallet name: wallets/NAME/wallet.wallet or a legacy Pong wallet.
     #[arg(long, conflicts_with = "wallet")]
     player: Option<String>,
     /// Show the gray accepted-position paddle markers for diagnostics.
@@ -129,7 +129,7 @@ enum Command {
         #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=300))]
         wait_secs: u64,
     },
-    /// Print the public player key and receiving address. Does not connect or spend.
+    /// Print the public player key and game address. Does not connect or spend.
     Address,
     /// Send sompi from the selected wallet to a Kaspa address.
     Send { address: String, amount_sompi: u64 },
@@ -141,6 +141,8 @@ enum Command {
     MenuSend { address: String, amount_sompi: Option<u64>, fee: node::wallet::SendFee },
     #[command(skip)]
     MenuLogout,
+    #[command(skip)]
+    MenuShowRecoveryPhrase,
 }
 fn keys(wallet: Option<&Wallet>) -> Result<(secp256k1::Keypair, secp256k1::Keypair)> {
     let wallet = wallet.ok_or("select an explicit wallet with NAME, --player NAME or --wallet FILE")?;
@@ -271,6 +273,7 @@ fn run_session(
     let mut menu_error = None;
     let mut menu_player = None;
     let mut menu_lookup = None;
+    let account_xpub = wallet.and_then(Wallet::account_xpub).cloned();
     // Menu preferences persist across matches, resetting on every client start.
     let mut settings = menu::GameSettings::default();
     let mut _signer_locks = Vec::new();
@@ -305,7 +308,7 @@ fn run_session(
                         .wallet
                         .as_ref()
                         .map(|path| {
-                            let name = if path.file_name().is_some_and(|name| name == "wallet.json") {
+                            let name = if path.file_name().is_some_and(|name| name == "wallet.json" || name == "wallet.wallet") {
                                 path.parent().and_then(|parent| parent.file_name())
                             } else {
                                 path.file_stem()
@@ -317,6 +320,11 @@ fn run_session(
                     address: identity["address"].as_str().ok_or("wallet address unavailable")?.to_owned(),
                     network: menu_config.network.clone(),
                     balance: std::sync::Arc::new(std::sync::Mutex::new(menu::Balance::Loading)),
+                    other_balance: std::sync::Arc::new(std::sync::Mutex::new(if account_xpub.is_some() {
+                        menu::OtherAddressBalance::Scanning
+                    } else {
+                        menu::OtherAddressBalance::NotApplicable
+                    })),
                 });
                 menu_lookup = Some((menu_config, pubkey(&player)));
             }
@@ -345,12 +353,18 @@ fn run_session(
                         loop {
                             let result = tokio::time::timeout(std::time::Duration::from_secs(15), async {
                                 let node = connection.get(&config).await.map_err(|e| e.to_string())?;
-                                node.utxos(&[p2pk(&public)]).await.map_err(|e| e.to_string())
+                                let coins = node.utxos(&[p2pk(&public)]).await.map_err(|e| e.to_string())?;
+                                let daa = if coins.iter().any(|coin| coin.utxo.is_coinbase) {
+                                    node.info().await.ok().map(|info| info.virtual_daa_score)
+                                } else {
+                                    None
+                                };
+                                Ok::<_, String>(menu::Balance::Coins { coins, daa, coinbase_maturity: config.coinbase_maturity_daa })
                             })
                             .await;
                             if let Ok(mut balance) = state.lock() {
                                 *balance = match result {
-                                    Ok(Ok(coins)) => menu::Balance::Coins(coins),
+                                    Ok(Ok(balance)) => balance,
                                     _ => menu::Balance::Unavailable,
                                 };
                             }
@@ -363,12 +377,48 @@ fn run_session(
             } else {
                 None
             };
+            // Pause wallet discovery whenever the menu hands control to a game or transaction.
+            let discovery_worker = match (&next_command, &menu_player, &menu_lookup, &account_xpub) {
+                (None, Some(player), Some((config, _)), Some(account)) => {
+                    let state = player.other_balance.clone();
+                    let config = config.clone();
+                    let account = account.clone();
+                    let mut connection = shared.clone();
+                    Some(runtime.spawn(async move {
+                        loop {
+                            let result = tokio::time::timeout(Duration::from_secs(30), async {
+                                let node = connection.get(&config).await.map_err(|error| error.to_string())?;
+                                let coins =
+                                    node::wallet::discover_other_coins(&node, &account).await.map_err(|error| error.to_string())?;
+                                let daa = if coins.iter().any(|coin| coin.utxo.is_coinbase) {
+                                    node.info().await.ok().map(|info| info.virtual_daa_score)
+                                } else {
+                                    None
+                                };
+                                Ok::<_, String>(menu::Balance::Coins { coins, daa, coinbase_maturity: config.coinbase_maturity_daa })
+                            })
+                            .await;
+                            if let Ok(mut balance) = state.lock() {
+                                *balance = match result {
+                                    Ok(Ok(balance)) => menu::OtherAddressBalance::Known(balance),
+                                    _ => menu::OtherAddressBalance::Unavailable,
+                                };
+                            }
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                        }
+                    }))
+                }
+                _ => None,
+            };
             let broadcast_nodes = o.broadcast_nodes.map(usize::from).unwrap_or_else(|| {
                 menu_lookup.as_ref().map(|(c, _)| c.broadcast.nodes).unwrap_or_else(|| node::rpc::broadcast::Settings::default().nodes)
             });
             let selected =
                 prompted_command(next_command.take(), menu_error.as_deref(), menu_player.as_ref(), &mut settings, broadcast_nodes);
             if let Some(worker) = balance_worker {
+                worker.abort();
+            }
+            if let Some(worker) = discovery_worker {
                 worker.abort();
             }
             let selected = selected?;
@@ -686,6 +736,7 @@ fn prompted_command_with(
                 Some(menu::Action::ConfigureReserveTarget) => Command::MenuReserveTarget,
                 Some(menu::Action::Consolidate) => Command::Consolidate,
                 Some(menu::Action::Resume) => Command::Resume,
+                Some(menu::Action::ShowRecoveryPhrase) => Command::MenuShowRecoveryPhrase,
                 Some(menu::Action::Logout) => Command::MenuLogout,
                 Some(menu::Action::Host) => Command::Host { json: false },
                 Some(menu::Action::Join) => Command::Join { code: None, json: false },
@@ -804,22 +855,19 @@ async fn execute(
         Command::Queues => return queue_launch::wallet(&c, wallet, shared, *settings).await,
         Command::Consolidate => return queue_launch::consolidate(&c, wallet, shared).await,
         Command::Resume => return queue_launch::resume(&c, wallet, shared, false).await,
+        Command::MenuShowRecoveryPhrase => {
+            menu::show_recovery_phrase(wallet.ok_or("select a wallet first")?)?;
+            return Ok(());
+        }
         Command::Send { address, amount_sompi } => {
-            let (player, _) = keys(wallet)?;
+            let wallet = wallet.ok_or("select a wallet first")?;
+            let amount = (!send_all).then_some(amount_sompi);
             if menu_mode {
                 let ui = network_ui::Setup::transfer()?;
                 ui.set_status("Preparing transfer. q/Esc: cancel before submission.");
                 let Some(node) = ui.read(shared.get(&c)).await else { return Ok(()) };
                 let n = node?;
-                let Some(transaction) = ui
-                    .read(async {
-                        if send_all {
-                            node::wallet::prepare_send_all_with_fee(&n, &c, &player, &address, send_fee).await
-                        } else {
-                            node::wallet::prepare_send_with_fee(&n, &c, &player, &address, amount_sompi, send_fee).await
-                        }
-                    })
-                    .await
+                let Some(transaction) = ui.read(node::wallet::prepare_wallet_send(&n, &c, wallet, &address, amount, send_fee)).await
                 else {
                     return Ok(());
                 };
@@ -835,13 +883,7 @@ async fn execute(
                 return Ok(());
             }
             let n = shared.get(&c).await?;
-            if send_all {
-                let (tx, fee) = node::wallet::prepare_send_all_with_fee(&n, &c, &player, &address, send_fee).await?;
-                eprintln!("Transaction fee: {} KAS", menu::format_kas(fee));
-                println!("{}", shared.submit(&n, &tx).await?);
-                return Ok(());
-            }
-            let (tx, fee) = node::wallet::prepare_send_with_fee(&n, &c, &player, &address, amount_sompi, send_fee).await?;
+            let (tx, fee) = node::wallet::prepare_wallet_send(&n, &c, wallet, &address, amount, send_fee).await?;
             eprintln!("Transaction fee: {} KAS", menu::format_kas(fee));
             let txid = shared.submit(&n, &tx).await?;
             println!("{txid}");
