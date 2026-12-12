@@ -143,6 +143,8 @@ enum Command {
     MenuLogout,
     #[command(skip)]
     MenuShowRecoveryPhrase,
+    #[command(skip)]
+    MenuArena,
 }
 fn keys(wallet: Option<&Wallet>) -> Result<(secp256k1::Keypair, secp256k1::Keypair)> {
     let wallet = wallet.ok_or("select an explicit wallet with NAME, --player NAME or --wallet FILE")?;
@@ -736,6 +738,7 @@ fn prompted_command_with(
                 Some(menu::Action::ConfigureReserveTarget) => Command::MenuReserveTarget,
                 Some(menu::Action::Consolidate) => Command::Consolidate,
                 Some(menu::Action::Resume) => Command::Resume,
+                Some(menu::Action::Arena) => Command::MenuArena,
                 Some(menu::Action::ShowRecoveryPhrase) => Command::MenuShowRecoveryPhrase,
                 Some(menu::Action::Logout) => Command::MenuLogout,
                 Some(menu::Action::Host) => Command::Host { json: false },
@@ -855,6 +858,10 @@ async fn execute(
         Command::Queues => return queue_launch::wallet(&c, wallet, shared, *settings).await,
         Command::Consolidate => return queue_launch::consolidate(&c, wallet, shared).await,
         Command::Resume => return queue_launch::resume(&c, wallet, shared, false).await,
+        Command::MenuArena => {
+            let wallet = wallet.ok_or("select a wallet first")?;
+            return queue_launch::arena::open(&c, wallet, shared, settings).await;
+        }
         Command::MenuShowRecoveryPhrase => {
             menu::show_recovery_phrase(wallet.ok_or("select a wallet first")?)?;
             return Ok(());

@@ -13,3 +13,6 @@ fn current_artifact_compilation_is_reproducible() {
         .unwrap();
     assert_eq!(reusable::artifact().unwrap().id, rebuilt.id);
 }
+
+#[path = "contract/matchmaking.rs"]
+mod matchmaking;

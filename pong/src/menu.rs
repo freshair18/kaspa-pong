@@ -126,6 +126,7 @@ fn balance_text(
 pub enum Action {
     Host,
     Join,
+    Arena,
     Configure,
     Send,
     Queues,
@@ -1270,6 +1271,7 @@ fn navigation_key(page: &mut MenuPage, key: PromptKey) -> Option<Prompt<Action>>
             *page = MenuPage::Hints(0);
             return None;
         }
+        (MenuPage::Main, PromptKey::Character('8')) => Action::Arena,
         (MenuPage::Main, PromptKey::Character('7')) => Action::Logout,
         (MenuPage::Main, key) => return action_key(key),
         (MenuPage::Hints(index), PromptKey::Previous | PromptKey::Character('p' | 'P')) => {
@@ -1352,8 +1354,9 @@ fn identity_frame(player: Option<&MenuIdentity>, details: bool) -> String {
     }
 }
 pub fn menu_frame(player: Option<&MenuIdentity>, settings: GameSettings, _broadcast_nodes: usize) -> String {
+    let arena = if player.is_some_and(|player| player.network == super::node::matchmaking::NETWORK) { "\n  8  Arena" } else { "" };
     format!(
-        "PONG\n{}\n  1  Host game (RIGHT)\n  2  Join game (LEFT)\n  3  Game settings\n  4  Wallet\n  5  Advanced settings\n  6  Hints\n  7  Log out\n  q  Quit\n\nHosting: {}\nStake: {} KAS per player + network fees\n\nNumber: choose · No Enter needed",
+        "PONG\n{}\n  1  Host game (RIGHT)\n  2  Join game (LEFT)\n  3  Game settings\n  4  Wallet\n  5  Advanced settings\n  6  Hints\n  7  Log out{arena}\n  q  Quit\n\nHosting: {}\nStake: {} KAS per player + network fees\n\nNumber: choose · No Enter needed",
         identity_frame(player, false),
         settings.summary(),
         settings.stake_kas

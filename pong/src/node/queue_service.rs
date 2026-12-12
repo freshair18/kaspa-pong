@@ -2,7 +2,7 @@
 //! separate workers, so RPC delays never own the terminal or its input thread.
 use super::{
     Config,
-    queue_book::{Book, Effect, Session, Signed},
+    queue_book::{Book, Effect, PublicStart, Session, Signed},
     queue_codes::HostCode,
     queue_sets::{self, Authorization, Record},
     queue_tracker::QueueStage,
@@ -233,6 +233,7 @@ struct QuotePolicy {
     try_without_wallet: bool,
     mass_selection_topup: Option<u64>,
     replacement: Option<(u64, u64)>,
+    required_funding: Option<TransactionOutpoint>,
 }
 
 /// Record timings off the gameplay and broadcast workers. Join events by txid.
@@ -451,11 +452,16 @@ impl Service {
         Ok(proof)
     }
 
+    pub fn public_offer(&self, tag: [u8; 8], start: PublicStart) -> Option<HostCode> {
+        self.0.book.lock().ok()?.public_offer(tag, start)
+    }
+
     pub async fn reserve_host_offer(
         &self,
         code: HostCode,
         expected_guest: Option<Vec<u8>>,
         checkpoint: Option<HostOfferCheckpoint>,
+        public_start: Option<PublicStart>,
     ) -> Result<()> {
         self.edit(move |book| {
             // Save the idle checkpoint and the offer together, before revealing
@@ -471,7 +477,7 @@ impl Service {
                 }
                 book.advance_idle_checkpoint(cursor, daa);
             }
-            book.reserve_offer(code, expected_guest, false)
+            book.reserve_offer_with_start(code, expected_guest, false, public_start)
         })
         .await
     }
@@ -547,7 +553,12 @@ impl Service {
         view.records = book.wallet.records.clone();
         view.created_count = book.wallet.created_count;
         view.auto_create = book.may_auto_create();
-        view.offers = book.offers.iter().filter(|o| o.available).map(|o| o.code.clone()).collect();
+        view.offers = book
+            .offers
+            .iter()
+            .filter(|offer| offer.available && offer.public_start.is_none_or(|start| start.active(book.daa)))
+            .map(|offer| offer.code.clone())
+            .collect();
         let parent = current.as_ref().and_then(|s| book.pending_resolve(s.id)).map(|p| p.authorization.transaction.id());
         if parent.is_none() {
             view.movement = None;
@@ -758,6 +769,16 @@ impl Service {
     ) -> Result<Quote<T>> {
         self.quote_mode(sources, QuotePolicy::default(), move |b, c, f, _| make(b, c, f)).await
     }
+    pub async fn quote_public_join<T: Send + 'static>(
+        &self,
+        sources: Vec<(TransactionOutpoint, UtxoEntry)>,
+        funding: TransactionOutpoint,
+        mut make: impl FnMut(&TxBuilder<'_>, &[Funding], u64) -> Result<(Transaction, T)> + Send + 'static,
+    ) -> Result<Quote<T>> {
+        let policy = QuotePolicy { required_funding: Some(funding), ..Default::default() };
+        self.quote_mode(sources, policy, move |b, coins, fee, _| make(b, coins, fee)).await
+    }
+
     pub fn wallet_summary(network: &str, owner: &str) -> Option<(usize, u64)> {
         let key = format!("{network}:{owner}");
         let service = SERVICES.get()?.lock().ok()?.get(&key)?.clone();
@@ -770,7 +791,8 @@ impl Service {
         policy: QuotePolicy,
         mut make: impl FnMut(&TxBuilder<'_>, &[Funding], u64, bool) -> Result<(Transaction, T)> + Send + 'static,
     ) -> Result<Quote<T>> {
-        let QuotePolicy { movement_session, contact, mut try_without_wallet, mass_selection_topup, replacement } = policy;
+        let QuotePolicy { movement_session, contact, mut try_without_wallet, mass_selection_topup, replacement, required_funding } =
+            policy;
         let mut funding_time = Duration::ZERO;
         let mut pricing_time = Duration::ZERO;
         let mut pricing_passes = 0;
@@ -840,6 +862,20 @@ impl Service {
                         passes += 1;
                         make(b, coins, fee, true)
                     };
+                    if let Some(required) = required_funding {
+                        let mut ordered = coins;
+                        ordered.sort_by_key(|coin| (coin.outpoint != required, std::cmp::Reverse(coin.utxo.amount)));
+                        if ordered.first().is_none_or(|coin| coin.outpoint != required) {
+                            return Err("the released public wager is not spendable yet".into());
+                        }
+                        let rate = super::fee_policy::selected_rate(&attempt_config);
+                        return queue_sets::funded_prefixes(&attempt_config, &ordered, rate, &mut |coins, fee| {
+                            if coins.is_empty() {
+                                return Err("the public reservation must spend the released wager".into());
+                            }
+                            build(coins, fee)
+                        });
+                    }
                     if !stale_spends.is_empty() || replacement.is_some() {
                         let rate = super::fee_policy::selected_rate(&attempt_config);
                         let mut ordered = coins.clone();
@@ -2150,7 +2186,7 @@ impl Service {
     }
     async fn send_pending(&self, signed: Signed, first_send: bool, queued_at: Instant) -> std::result::Result<bool, String> {
         let worker_started = Instant::now();
-        let Signed { authorization, effect, fee, .. } = signed;
+        let Signed { authorization, effect, fee, attempted_ms } = signed;
         let resolves = authorization.purpose == "resolve";
         let collects = authorization.purpose == "collect queues";
         let timeout = authorization.purpose == "timeout";
@@ -2182,6 +2218,28 @@ impl Service {
                 return Ok(false);
             }
             dependency_check_ms = dependency_started.elapsed().as_secs_f64() * 1000.0;
+        }
+        let public_start = if let Effect::Game { session } = effect
+            && matches!(authorization.purpose.as_str(), "start" | "reserve wager")
+        {
+            self.0
+                .book
+                .lock()
+                .map_err(|_| "journal lock poisoned")?
+                .session(session)
+                .map_err(|error| error.to_string())?
+                .public_start
+                .map(|start| (session, start))
+        } else {
+            None
+        };
+        if let Some((session, start)) = public_start
+            && !start.active(node.info().await.map_err(|error| error.to_string())?.virtual_daa_score)
+        {
+            if attempted_ms == 0 {
+                self.edit(move |book| book.expire_unsubmitted_public_launch(id, session)).await.map_err(|error| error.to_string())?;
+            }
+            return Ok(false);
         }
         // Authorization already saved the exact transaction and reserved its inputs.
         // If the attempt timestamp is lost on crash, recovery rechecks and resends
@@ -2472,6 +2530,7 @@ impl Service {
             try_without_wallet: lane_fee_first,
             mass_selection_topup: mass_topup,
             replacement,
+            required_funding: None,
         };
         self.quote_mode(sources, policy, move |b, coins, fee, refill| {
             let target = if refill { reserve_target } else { 0 };
@@ -2783,12 +2842,15 @@ pub(super) fn recovery_action(
         stage if stage.restoring_set(owner).is_some() => Some(GameAction::RestoreBank),
         QueueStage::Lobby { .. } | QueueStage::Invitation { .. }
             if session.side(owner) == 0
-                && (session.cancel_requested || super::client::now_ms().saturating_sub(session.created_ms) > 60 * 60 * 1000) =>
+                && (session.cancel_requested
+                    || !session.start_window_open(daa)
+                    || super::client::now_ms().saturating_sub(session.created_ms) > 60 * 60 * 1000) =>
         {
             Some(GameAction::Cancel)
         }
         QueueStage::Lobby { .. }
             if !session.cancel_requested
+                && session.public_start.is_none()
                 && session.side(owner) == 1
                 && offers.iter().any(|o| {
                     o.automatic

@@ -8,7 +8,7 @@ use kaspa_pong::{
 };
 use node::{
     Config,
-    queue_book::{Effect, Session},
+    queue_book::{Effect, PublicStart, Session},
     queue_codes::{Descriptor, HostCode, Reservation},
     queue_service::{GameAction, Quote, Service, View},
     queue_tracker::QueueStage,
@@ -25,6 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod arena;
 mod consolidation;
 
 fn interactive(json: bool) -> bool {
@@ -93,12 +94,13 @@ async fn wait_tx(service: &Service, id: Hash, enabled: bool, label: &str) -> Res
         }
     }
 }
-async fn create_set(service: &Service, wager: u64, enabled: bool) -> Result<Option<Set>> {
+async fn create_set(service: &Service, wager: u64, enabled: bool, reserve_only: bool) -> Result<Option<Set>> {
     let Some((view, _)) = ready(service, enabled, "Checking existing reusable queues…", false).await? else { return Ok(None) };
     let automatic = view.auto_create;
     let floor = reusable::recommended_reserve(wager)?;
     let reserve = service.queue_reserve_target().max(floor);
-    let capital = wager.checked_add(reserve).ok_or("queue capital overflow")?;
+    let backing = if reserve_only { 0 } else { wager };
+    let capital = backing.checked_add(reserve).ok_or("queue capital overflow")?;
     let mut nonce = [0u8; 32];
     getrandom::getrandom(&mut nonce).map_err(|_| "secure randomness unavailable")?;
     let nonce = Hash::from_bytes(nonce);
@@ -130,7 +132,7 @@ async fn create_set(service: &Service, wager: u64, enabled: bool) -> Result<Opti
     let body = format!(
         "Queue balance: {} KAS\nWager backing: {} KAS\nReserve: {} KAS\n\nMoves and contacts can draw from the reserve above the protected floor.\nClose an idle set to withdraw its balance.\n\n{}\n{}",
         menu::format_kas(capital),
-        menu::format_kas(wager),
+        menu::format_kas(backing),
         menu::format_kas(reserve),
         fee_details(service, &quote)?,
         if automatic { "No existing sets · uses your auto-approval setting." } else { "Additional set · press Enter to approve." }
@@ -155,7 +157,7 @@ async fn choose_set(service: &Service, wager: u64, enabled: bool) -> Result<Opti
             return Ok(Some((set.clone(), source)));
         }
         if view.auto_create {
-            return Ok(create_set(service, wager, enabled).await?.map(|set| (set, "queue_creation")));
+            return Ok(create_set(service, wager, enabled, false).await?.map(|set| (set, "queue_creation")));
         }
         let status = sets_frame(&view);
         match menu::queue_choice(
@@ -179,7 +181,7 @@ async fn choose_set(service: &Service, wager: u64, enabled: bool) -> Result<Opti
                 }
                 let _ = ui.finish();
             }
-            Some('2') => return Ok(create_set(service, wager, enabled).await?.map(|set| (set, "queue_creation"))),
+            Some('2') => return Ok(create_set(service, wager, enabled, false).await?.map(|set| (set, "queue_creation"))),
             _ => return Ok(None),
         }
     }
@@ -273,7 +275,7 @@ pub async fn host(
     started: Instant,
 ) -> Result<()> {
     let next = Next::Host { settings: *settings, offer: None, expected: None };
-    matches(service(c, wallet, connection)?, json, next, started, &mut settings.big_scores).await
+    matches(service(c, wallet, connection)?, json, next, started, &mut settings.big_scores, None).await
 }
 pub async fn join(
     c: &Config,
@@ -284,9 +286,16 @@ pub async fn join(
     started: Instant,
     big_scores: &mut bool,
 ) -> Result<()> {
-    matches(service(c, wallet, connection)?, json, Next::Join { code: code.into(), expected: None }, started, big_scores).await
+    matches(service(c, wallet, connection)?, json, Next::Join { code: code.into(), expected: None }, started, big_scores, None).await
 }
-async fn matches(service: Service, json: bool, mut next: Next, mut started: Instant, big_scores: &mut bool) -> Result<()> {
+async fn matches(
+    service: Service,
+    json: bool,
+    mut next: Next,
+    mut started: Instant,
+    big_scores: &mut bool,
+    mut public: Option<PublicStart>,
+) -> Result<()> {
     let enabled = interactive(json);
     loop {
         let id = match next {
@@ -310,16 +319,23 @@ async fn matches(service: Service, json: bool, mut next: Next, mut started: Inst
                     }
                     let peer = expected.as_ref().map(|e| e.guest.clone());
                     // Once saving starts, finish it so Escape can abandon any saved offer.
-                    service.reserve_host_offer(code.clone(), peer, checkpoint?).await?;
+                    service.reserve_host_offer(code.clone(), peer, checkpoint?, None).await?;
                     (code, ui)
                 };
                 let text = code.text()?;
                 let terms = code.terms()?;
-                ui.set_status(&format!("HOST · You play RIGHT\n{}\n\nShare this complete game code:\nCODE: {text}\n\nYour queues are ready. Waiting for the guest to reserve their wager.\nEsc/q: return to menu.",terms.summary()));
+                if public.is_some() {
+                    ui.set_status(&format!("PUBLIC MATCH · You play RIGHT\n{}\n\nBoth players are ready. Waiting for the guest to enter.\nEsc/q: cancel launch.", terms.summary()));
+                } else {
+                    ui.set_status(&format!("HOST · You play RIGHT\n{}\n\nShare this complete game code:\nCODE: {text}\n\nYour queues are ready. Waiting for the guest to reserve their wager.\nEsc/q: return to menu.",terms.summary()));
+                }
                 if !enabled {
                     eprintln!("{}\nCODE: {text}", terms.summary());
                 }
                 let found = loop {
+                    if public.is_some_and(|start| !start.active(service.snapshot().daa)) {
+                        break None;
+                    }
                     if let Some(id) = service.host_session(&code) {
                         break Some(id);
                     }
@@ -336,6 +352,9 @@ async fn matches(service: Service, json: bool, mut next: Next, mut started: Inst
                             Ok(())
                         })
                         .await?;
+                    if !cancelled && public.is_some_and(|start| !start.active(service.snapshot().daa)) {
+                        return Err("Public readiness expired before the match opened. Check My matches for the wager status.".into());
+                    }
                     return Ok(());
                 }
                 found.unwrap()
@@ -363,7 +382,7 @@ async fn matches(service: Service, json: bool, mut next: Next, mut started: Inst
                     }
                     id
                 } else {
-                    match prepare_join(&service, host, owner, enabled, expected.is_none(), started).await? {
+                    match prepare_join(&service, host, owner, enabled, expected.is_none(), started, public).await? {
                         Some(id) => id,
                         None => return Ok(()),
                     }
@@ -374,6 +393,7 @@ async fn matches(service: Service, json: bool, mut next: Next, mut started: Inst
         let result = play(&service, id, json, score_preference.clone()).await;
         *big_scores = score_preference.load(Ordering::Relaxed);
         let Some((request, session, new_offer)) = result? else { return Ok(()) };
+        public = None;
         started = Instant::now();
         let expected = Expected::from_session(&session)?;
         next = match request {
@@ -400,6 +420,61 @@ async fn matches(service: Service, json: bool, mut next: Next, mut started: Inst
     }
 }
 
+async fn prepared_public_set(service: &Service, enabled: bool) -> Result<Option<(Set, &'static str)>> {
+    let Some((view, source)) = ready(service, enabled, "Checking reusable queues for the public match…", true).await? else {
+        return Ok(None);
+    };
+    Service::available(&view)
+        .into_iter()
+        .max_by_key(|set| set.balance())
+        .map(|set| (set.clone(), source))
+        .map(Some)
+        .ok_or_else(|| "Prepare reusable queues before signaling Ready in My matches.".into())
+}
+
+async fn launch_public(
+    service: Service,
+    activation: node::matchmaking::Activation,
+    release: Option<kaspa_consensus_core::tx::Transaction>,
+    connection: &mut node::rpc::startup::Connection,
+    settings: &mut menu::GameSettings,
+) -> Result<()> {
+    let claim = &activation.claim;
+    let public = PublicStart { funding: claim.release_outpoint(), deadline: activation.deadline };
+    let node = service.node().await?;
+    if !public.active(node.info().await?.virtual_daa_score) {
+        return Err("The players' readiness expired. Check My matches for the wager status.".into());
+    }
+    let tag = activation.tag();
+    let started = Instant::now();
+    let next = if service.player().x_only_public_key().0 == claim.host() {
+        let code = if let Some(code) = service.public_offer(tag, public) {
+            code
+        } else {
+            let Some((set, _)) = prepared_public_set(&service, interactive(false)).await? else { return Ok(()) };
+            let code = HostCode::new(&service.config().network, tag, &set)?;
+            let checkpoint = service.host_offer_checkpoint().await?;
+            service.reserve_host_offer(code.clone(), Some(claim.guest().serialize().to_vec()), checkpoint, Some(public)).await?;
+            code
+        };
+        if let Some(tx) = release {
+            if !public.active(node.info().await?.virtual_daa_score) || !claim.is_live(&node).await? {
+                return Err("The claim or readiness changed. Check My matches.".into());
+            }
+            if node::matchmaking::min_release_fee(&tx, service.config())? > node::matchmaking::RELEASE_FEE {
+                return Err("Current network fees exceed the agreed release fee. The guest can refund after expiry.".into());
+            }
+            let _input = node::reservations::Claim::inputs(vec![claim.outpoint()])?;
+            connection.submit(&node, &tx).await?;
+        }
+        Next::Host { settings: *settings, offer: Some(code), expected: None }
+    } else {
+        let code = node::invitations::rendezvous_code(&claim.host().serialize(), &tag)?;
+        Next::Join { code, expected: None }
+    };
+    matches(service, false, next, started, &mut settings.big_scores, Some(public)).await
+}
+
 async fn prepare_join(
     service: &Service,
     host: HostCode,
@@ -407,9 +482,12 @@ async fn prepare_join(
     enabled: bool,
     review_terms: bool,
     started: Instant,
+    public: Option<PublicStart>,
 ) -> Result<Option<Hash>> {
     let wager = u64::from(host.terms()?.stake_kas) * 100_000_000;
-    let Some((set, source)) = choose_set(service, wager, enabled).await? else { return Ok(None) };
+    let selected =
+        if public.is_some() { prepared_public_set(service, enabled).await? } else { choose_set(service, wager, enabled).await? };
+    let Some((set, source)) = selected else { return Ok(None) };
     log_queue_set_ready("join", source, started);
     let ui = network_ui::Setup::new(enabled)?;
     ui.set_status("Preparing your wager reservation…");
@@ -422,21 +500,28 @@ async fn prepare_join(
     let offer = reservation.offer()?;
     let before = set.clone();
     let capital = reservation.capital;
+    let make = move |b: &argent_runtime::TxBuilder<'_>, coins: &[Funding], fee| {
+        Ok((
+            reusable::reserve_with_payload(
+                b,
+                &before,
+                &offer,
+                &owner,
+                capital,
+                reusable::QueueFunding { coins, fee },
+                payload.clone(),
+            )?,
+            (),
+        ))
+    };
     let Some(quote) = ui
-        .read(service.quote(cells(&set), move |b, coins, fee| {
-            Ok((
-                reusable::reserve_with_payload(
-                    b,
-                    &before,
-                    &offer,
-                    &owner,
-                    capital,
-                    reusable::QueueFunding { coins, fee },
-                    payload.clone(),
-                )?,
-                (),
-            ))
-        }))
+        .read(async {
+            if let Some(start) = public {
+                service.quote_public_join(cells(&set), start.funding, make).await
+            } else {
+                service.quote(cells(&set), make).await
+            }
+        })
         .await
     else {
         return Ok(None);
@@ -452,8 +537,13 @@ async fn prepare_join(
         menu::format_kas(capital - set.balance()),
         fee_details(service, &quote)?
     );
-    if review_terms && !review("Join game · You play LEFT", body, true).await? {
+    if (review_terms || public.is_some()) && !review("Join game · You play LEFT", body, public.is_none()).await? {
         return Ok(None);
+    }
+    if let Some(start) = public
+        && !start.active(service.node().await?.info().await?.virtual_daa_score)
+    {
+        return Err("Public readiness expired. The released wager is in your wallet.".into());
     }
     let id = quote.transaction.id();
     let seed = Session {
@@ -472,6 +562,7 @@ async fn prepare_join(
         cursor: Hash::from_bytes([0; 32]),
         anchor: Hash::from_bytes([0; 32]),
         fee_budget: service.config().fee_budget_sompi,
+        public_start: public,
     };
     service.authorize(quote, "reserve wager", Effect::Game { session: id }, vec![], false, Some(seed)).await?;
     Ok(Some(id))
@@ -858,7 +949,10 @@ async fn play(
             let mut batch = vec![];
             let action = match session.stage.as_ref() {
                 Some(QueueStage::Lobby { .. })
-                    if side == 1 && !view.pending.iter().any(|p| p.game == Some(id)) && !session.cancel_requested =>
+                    if side == 1
+                        && session.start_window_open(view.daa)
+                        && !view.pending.iter().any(|p| p.game == Some(id))
+                        && !session.cancel_requested =>
                 {
                     Some(GameAction::Start)
                 }
@@ -945,6 +1039,9 @@ async fn play(
         }
         let stage = session.stage.as_ref().map(QueueStage::display).unwrap_or(node::tracker::Stage::AwaitingLobby);
         let hint = match session.stage {
+            Some(QueueStage::Lobby { .. } | QueueStage::Invitation { .. }) if !session.start_window_open(view.daa) => {
+                "Public readiness expired. The guest wallet can recover the reservation."
+            }
             None => "Reservation submitted. Waiting for chain acceptance.",
             Some(QueueStage::Lobby { .. } | QueueStage::Invitation { .. }) if side == 0 => {
                 "Your wager is reserved. Waiting for the host to start."
@@ -1095,7 +1192,7 @@ pub async fn wallet(
             continue;
         }
         if value == 'c' {
-            let _ = create_set(&service, u64::from(settings.stake_kas) * 100_000_000, interactive(false)).await?;
+            let _ = create_set(&service, u64::from(settings.stake_kas) * 100_000_000, interactive(false), false).await?;
             continue;
         }
         if value == 'h' {

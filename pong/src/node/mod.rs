@@ -4,6 +4,7 @@ pub mod client;
 pub mod fee_policy;
 pub mod fees;
 pub mod invitations;
+pub mod matchmaking;
 pub mod queue_book;
 pub mod queue_codes;
 pub mod queue_service;

@@ -309,7 +309,7 @@ impl ScreenFrame {
                 RowStyle::PublicKey
             } else if text.starts_with("MATCH · ") {
                 RowStyle::Heading
-            } else if text.starts_with(">>> ") {
+            } else if text.starts_with(">>> ") || text.starts_with("› ") {
                 RowStyle::Action
             } else if [
                 "Auto-approve",
@@ -340,6 +340,8 @@ impl ScreenFrame {
                 "GAME STATUS",
                 "QUEUE RECOVERY",
                 "IMPORT WALLET · ",
+                "PONG ARENA",
+                "MATCH DETAILS",
                 "Queue balance:",
                 "Wager backing:",
                 "Recoverable buffer:",
@@ -425,6 +427,20 @@ impl Terminal {
 
     pub fn prompt_key(&self, timeout: Duration) -> io::Result<Option<PromptKey>> {
         self.read_prompt_key(timeout, false)
+    }
+    /// Arena pages use arrows for single rows and Page Up/Down for a full screen.
+    pub fn arena_key(&self, timeout: Duration) -> io::Result<Option<PromptKey>> {
+        if !event::poll(timeout)? {
+            return Ok(None);
+        }
+        let Event::Key(key) = event::read()? else { return Ok(None) };
+        let mut keys = PROMPT_KEYS.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(press) = keys.filter(key, Instant::now(), true) else { return Ok(None) };
+        Ok(Some(match key.code {
+            KeyCode::PageUp => PromptKey::Character('['),
+            KeyCode::PageDown => PromptKey::Character(']'),
+            _ => press,
+        }))
     }
     pub fn prompt_text_key(&self, timeout: Duration) -> io::Result<Option<PromptKey>> {
         self.read_prompt_key(timeout, true)

@@ -1,0 +1,61 @@
+// Public matchmaking does not change the released Pong covenant.
+// The host funds only this offer output. The claim adds the guest's stake.
+state PublicOfferState {
+    pubkey host;
+    byte[8] tag;
+    int wager;
+    int expiry;
+}
+
+state PublicClaimState {
+    pubkey host;
+    pubkey guest;
+    byte[8] tag;
+    int wager;
+    int expiry;
+}
+
+actor PublicOffer owns PublicOfferState {
+    entry claim(pubkey guest, sig guest_sig) emits reservation: PublicClaim {
+        require(this.activeInputIndex == 0);
+        require(guest != host && checkSig(guest_sig, guest));
+        require(wager >= 500000000 && wager <= 25400000000);
+        require(reservation.value == wager);
+        // The offer output is separate from the stake and is returned in full.
+        require(tx.outputs.length >= 2);
+        require(tx.outputs[1].scriptPubKey == byte[](new ScriptPubKeyP2PK(host)));
+        require(tx.outputs[1].value >= self.value);
+        become reservation <- PublicClaim(PublicClaimState {
+            host: host, guest: guest, tag: tag, wager: wager, expiry: expiry,
+        });
+    }
+
+    entry withdraw(sig host_sig, int fee) emits none {
+        require(this.activeInputIndex == 0);
+        require(checkSig(host_sig, host) && fee >= 0 && fee < self.value);
+        require(tx.outputs.length >= 1);
+        require(tx.outputs[0].scriptPubKey == byte[](new ScriptPubKeyP2PK(host)));
+        require(tx.outputs[0].value >= self.value - fee);
+    }
+}
+
+actor PublicClaim owns PublicClaimState {
+    // Both signatures bind the complete funding transaction. The host
+    // contributes at this step, after the guest has claimed.
+    entry commit(sig host_sig, sig guest_sig) emits none {
+        require(checkSig(host_sig, host) && checkSig(guest_sig, guest));
+    }
+
+    entry refund(sig guest_sig, int fee) emits none {
+        require(this.activeInputIndex == 0);
+        require(checkSig(guest_sig, guest) && fee >= 0 && fee < self.value);
+        int accepted_daa = OpTxInputDaaScore(this.activeInputIndex);
+        require(accepted_daa >= 0);
+        if (expiry > accepted_daa) { require(this.ageDaa >= expiry - accepted_daa); }
+        require(tx.outputs.length >= 1);
+        require(tx.outputs[0].scriptPubKey == byte[](new ScriptPubKeyP2PK(guest)));
+        require(tx.outputs[0].value >= self.value - fee);
+    }
+}
+
+app PongMatchmaking { actor PublicOffer; actor PublicClaim; }

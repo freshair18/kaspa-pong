@@ -24,12 +24,30 @@ use std::{
 };
 
 const HISTORY: usize = 2048;
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct PublicStart {
+    pub funding: TransactionOutpoint,
+    pub deadline: u64,
+}
+
+impl PublicStart {
+    pub fn active(self, daa: u64) -> bool {
+        daa < self.deadline
+    }
+
+    fn funds(self, tx: &Transaction, daa: u64) -> bool {
+        self.active(daa) && tx.inputs.iter().any(|input| input.previous_outpoint == self.funding)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LocalOffer {
     pub code: HostCode,
     pub available: bool,
     pub expected_guest: Option<Vec<u8>>,
     pub automatic: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_start: Option<PublicStart>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Session {
@@ -48,11 +66,17 @@ pub struct Session {
     pub cursor: Hash,
     pub anchor: Hash,
     pub fee_budget: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_start: Option<PublicStart>,
 }
 impl Session {
     pub fn side(&self, owner: &[u8]) -> usize {
         usize::from(self.reservation.host.queue.owner == owner)
     }
+    pub fn start_window_open(&self, daa: u64) -> bool {
+        self.public_start.is_none_or(|start| start.active(daa))
+    }
+
     pub fn finished(&self) -> bool {
         self.recovered
             || matches!(self.stage, Some(QueueStage::Finished { .. } | QueueStage::Cancelled(_) | QueueStage::RecoveredReset(_)))
@@ -954,10 +978,12 @@ impl Book {
         self.wallet
             .available()
             .filter(|s| {
-                !self
-                    .offers
-                    .iter()
-                    .any(|o| o.available && o.code.queue.id == s.id().unwrap() && o.code.queue.generation == s.generation())
+                !self.offers.iter().any(|o| {
+                    o.available
+                        && o.code.queue.id == s.id().unwrap()
+                        && o.code.queue.generation == s.generation()
+                        && o.public_start.is_none_or(|start| start.active(self.daa))
+                })
             })
             .collect()
     }
@@ -1039,12 +1065,36 @@ impl Book {
             .map(|o| o.code.clone())
     }
     pub fn reserve_offer(&mut self, code: HostCode, expected_guest: Option<Vec<u8>>, automatic: bool) -> Result<()> {
+        self.reserve_offer_with_start(code, expected_guest, automatic, None)
+    }
+
+    pub(super) fn reserve_offer_with_start(
+        &mut self,
+        code: HostCode,
+        expected_guest: Option<Vec<u8>>,
+        automatic: bool,
+        public_start: Option<PublicStart>,
+    ) -> Result<()> {
+        if public_start.is_some_and(|start| !start.active(self.daa)) {
+            return Err("public readiness expired before the host could open its queues".into());
+        }
         if !self.available().iter().any(|s| s.id().ok() == Some(code.queue.id) && s.generation() == code.queue.generation) {
             return Err("queue set is already reserved or settling".into());
         }
-        self.offers.push(LocalOffer { code, available: true, expected_guest, automatic });
+        self.offers.push(LocalOffer { code, available: true, expected_guest, automatic, public_start });
         Ok(())
     }
+    pub(super) fn public_offer(&self, tag: [u8; 8], start: PublicStart) -> Option<HostCode> {
+        self.offers
+            .iter()
+            .find(|offer| {
+                offer.available
+                    && offer.code.tag == tag
+                    && offer.public_start.is_some_and(|saved| saved.funding == start.funding && saved.active(self.daa))
+            })
+            .map(|offer| offer.code.clone())
+    }
+
     pub fn abandon_offer(&mut self, tag: [u8; 8]) {
         for o in &mut self.offers {
             if o.code.tag == tag {
@@ -1075,6 +1125,16 @@ impl Book {
         let id = session.id;
         self.sessions.push(session);
         self.update_records(&[id]);
+        Ok(())
+    }
+    pub(super) fn expire_unsubmitted_public_launch(&mut self, id: Hash, session: Hash) -> Result<()> {
+        if self.is_pending(id)
+            && self.signed.iter().any(|signed| signed.authorization.transaction.id() == id && signed.attempted_ms == 0)
+        {
+            self.conflicted.insert(id);
+            self.request_cancel(session)?;
+            self.refresh_pending();
+        }
         Ok(())
     }
     pub fn request_cancel(&mut self, id: Hash) -> Result<()> {
@@ -1196,8 +1256,13 @@ impl Book {
         signed.authorization.validate(&builder, &self.wallet.owner)?;
         if let Effect::Game { session } = signed.effect {
             let s = self.sessions.iter_mut().find(|s| s.id == session).ok_or("missing game for authorization")?;
-            if signed.authorization.purpose == "start" && s.cancel_requested {
-                return Err("host offer was cancelled before authorization".into());
+            if signed.authorization.purpose == "start" {
+                if s.cancel_requested {
+                    return Err("host offer was cancelled before authorization".into());
+                }
+                if !s.start_window_open(self.daa) {
+                    return Err("public match readiness expired before start".into());
+                }
             }
             let total = s.authorized_fees.checked_add(if retry.is_some() { 0 } else { fee }).ok_or("game fee overflow")?;
             if total > s.fee_budget {
@@ -1602,7 +1667,10 @@ impl Book {
             && !self.sessions.iter().any(|s| s.id == id)
             && let Ok(reservation) = Reservation::parse(tx, &self.wallet.network)
             && let Some(local_offer) = self.offers.iter().find(|o| {
-                o.available && o.code == reservation.host && o.expected_guest.as_ref().is_none_or(|p| *p == reservation.guest.owner)
+                o.available
+                    && o.code == reservation.host
+                    && o.expected_guest.as_ref().is_none_or(|p| *p == reservation.guest.owner)
+                    && o.public_start.is_none_or(|start| start.funds(tx, daa))
             })
             && let Ok((lobby, guest)) = reservation.accepted(b, accepted, daa)
             && let Some(host) = self
@@ -1635,6 +1703,7 @@ impl Book {
                 cursor: self.cursor,
                 anchor: self.cursor,
                 fee_budget: self.default_fee_budget,
+                public_start: local_offer.public_start,
             });
             changed = true;
             changed_sessions.push(id);

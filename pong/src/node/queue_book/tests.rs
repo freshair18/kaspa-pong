@@ -149,6 +149,7 @@ fn fixture(b: &TxBuilder<'_>) -> Fixture {
         cursor: hash(0),
         anchor: hash(0),
         fee_budget: 1_000_000_000,
+        public_start: None,
     })
     .unwrap();
     sign(&mut left, tx.clone(), inputs.clone(), Effect::Game { session: id }, vec![], false);
@@ -170,6 +171,67 @@ fn reservation_replay_checks_declared_capital_against_queue_outputs() {
     reservation.capital += 1;
     let error = reservation.accepted(&builder, accepted, fixture.reserve.daa).unwrap_err();
     assert!(error.to_string().contains("capital does not match"));
+}
+
+#[test]
+fn public_lobby_requires_the_released_wager_and_recovers_when_readiness_expires() {
+    use super::super::queue_service::{GameAction, recovery_action};
+
+    let artifact = reusable::artifact().unwrap();
+    let builder = TxBuilder::new(&artifact).unwrap();
+    let mut game = fixture(&builder);
+    let mut start = PublicStart { funding: TransactionOutpoint::new(hash(88), 0), deadline: 150 };
+    game.right.offers[0].public_start = Some(start);
+    game.right.offers[0].expected_guest = Some(pubkey(&game.guest));
+    game.right.apply(&artifact, &[], std::slice::from_ref(&game.reserve)).unwrap();
+    assert!(game.right.session(game.id).is_err());
+
+    game.right.apply(&artifact, &[game.reserve.hash], &[]).unwrap();
+    start.funding = game.reserve.transactions[0].tx.inputs.last().unwrap().previous_outpoint;
+    game.right.offers[0].public_start = Some(start);
+    game.left.sessions[0].public_start = Some(start);
+    game.left.sessions[0].created_ms = super::super::client::now_ms();
+    let reservation = game.reserve.clone();
+    accept_both(&mut game, &artifact, &reservation);
+    let host = game.right.session(game.id).unwrap();
+    assert!(host.start_window_open(149));
+    assert!(!host.start_window_open(150));
+    let guest = game.left.session(game.id).unwrap();
+    assert!(recovery_action(guest, 149, &pubkey(&game.guest), &[]).is_none());
+    assert!(matches!(recovery_action(guest, 150, &pubkey(&game.guest), &[]), Some(GameAction::Cancel)));
+
+    let QueueStage::Lobby { lobby, sets } = host.stage.clone().unwrap() else { panic!("expected accepted lobby") };
+    let funding = coin(66, &game.host);
+    let (tx, _, _) = reusable::start(
+        &builder,
+        &lobby,
+        &sets[0],
+        &sets[1],
+        &game.host,
+        sets[1].balance(),
+        reusable::QueueFunding { coins: std::slice::from_ref(&funding), fee: 100_000 },
+    )
+    .unwrap();
+    let inputs = entries(&tx, QueueStage::Lobby { lobby, sets }.cells(), &funding);
+    let signed = Signed {
+        authorization: Authorization {
+            transaction: tx.clone(),
+            inputs: inputs.clone(),
+            purpose: "start".into(),
+            successors: vec![],
+            creates_set: false,
+        },
+        effect: Effect::Game { session: game.id },
+        attempted_ms: 0,
+        fee: 100_000,
+    };
+    game.right.daa = 150;
+    assert!(game.right.authorize(signed.clone(), &Config::default()).unwrap_err().to_string().contains("readiness expired"));
+    game.right.daa = 119;
+    game.right.authorize(signed, &Config::default()).unwrap();
+    accept_both(&mut game, &artifact, &block(2, 120, tx, inputs));
+    assert!(matches!(game.right.session(game.id).unwrap().stage, Some(QueueStage::Live(_))));
+    assert!(matches!(game.left.session(game.id).unwrap().stage, Some(QueueStage::Live(_))));
 }
 
 fn start_game(f: &mut Fixture, a: &Artifact, b: &TxBuilder<'_>) -> ChainBlock {

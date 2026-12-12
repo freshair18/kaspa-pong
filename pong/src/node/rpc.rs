@@ -554,6 +554,39 @@ impl Node {
             block.verbose_data.ok_or("sink lacks selected parent")?.selected_parent_hash
         })
     }
+    pub(super) async fn matchmaking_cursor(&self, first_daa: u64) -> Result<Hash> {
+        let mut cursor = self.info().await?.pruning_point_hash;
+        if self.block_daa(cursor).await? >= first_daa {
+            return Err("the node does not retain the complete offer window".into());
+        }
+        // Walk the selected-chain hashes without loading old acceptance
+        // data. Only read individual headers to locate the window boundary.
+        loop {
+            let page = request(self.rpc.get_virtual_chain_from_block(cursor, false, None)).await?;
+            if !page.removed_chain_block_hashes.is_empty() {
+                return Err("accepted chain changed while finding the offer window".into());
+            }
+            let hashes = &page.added_chain_block_hashes;
+            let last = *hashes.last().ok_or("node has no accepted blocks for the offer window")?;
+            if self.block_daa(last).await? < first_daa {
+                cursor = last;
+                continue;
+            }
+
+            let mut low = 0;
+            let mut high = hashes.len() - 1;
+            while low < high {
+                let mid = low + (high - low) / 2;
+                if self.block_daa(hashes[mid]).await? < first_daa {
+                    low = mid + 1;
+                } else {
+                    high = mid;
+                }
+            }
+            return Ok(low.checked_sub(1).map_or(cursor, |index| hashes[index]));
+        }
+    }
+
     pub async fn delta(&self, cursor: Hash) -> Result<Delta> {
         self.read_delta(cursor, false).await
     }
