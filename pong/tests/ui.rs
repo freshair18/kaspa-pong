@@ -118,7 +118,7 @@ mod menu {
 
     #[test]
     fn redirected_input_keeps_readline_codes_public_keys_and_eof() {
-        let mut input = Cursor::new("2\nq\n");
+        let mut input = Cursor::new("join\nq\n");
         let settings = menu::GameSettings { speed: GameSpeed::Medium, ..Default::default() };
         assert_eq!(menu::action(&mut input, &mut Vec::new(), settings, 8).unwrap(), Some(Action::Join));
         let mut remaining = String::new();

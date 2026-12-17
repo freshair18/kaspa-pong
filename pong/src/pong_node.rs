@@ -83,7 +83,7 @@ struct Options {
     /// Explicit local wallet file containing the player key.
     #[arg(long)]
     wallet: Option<PathBuf>,
-    /// Explicit wallet name: wallets/NAME/wallet.wallet or a legacy Pong wallet.
+    /// Explicit wallet name: ../wallets/NAME/wallet.wallet or a legacy Pong wallet.
     #[arg(long, conflicts_with = "wallet")]
     player: Option<String>,
     /// Show the gray accepted-position paddle markers for diagnostics.
@@ -786,6 +786,14 @@ fn prompted_command_with(
                 },
                 Some(menu::Action::ConfigureBroadcast) => match prompts.broadcast_nodes()? {
                     menu::Prompt::Selected(nodes) => Command::MenuBroadcast { nodes },
+                    menu::Prompt::Back => continue,
+                    menu::Prompt::Exit => return Ok(None),
+                },
+                Some(menu::Action::ConfigureExpiry) => match menu::invitation_expiry(settings.invitation_seconds)? {
+                    menu::Prompt::Selected(seconds) => {
+                        settings.invitation_seconds = seconds;
+                        continue;
+                    }
                     menu::Prompt::Back => continue,
                     menu::Prompt::Exit => return Ok(None),
                 },

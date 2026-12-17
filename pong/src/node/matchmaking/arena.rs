@@ -1,6 +1,6 @@
 //! Replay accepted blocks into a verified arena. Rebuild from the corrected
 //! chain after a reorg so an orphaned claim cannot keep its seat.
-use super::{AcceptedClaim, HEADER, LiveOffer, MAX_OFFER_LIFETIME_DAA, NETWORK, READY_WINDOW_DAA, Ready, readiness::READY_PREFIX};
+use super::{AcceptedClaim, HEADER, LiveOffer, MAX_OFFER_LIFETIME_DAA, READY_WINDOW_DAA, Ready, readiness::READY_PREFIX};
 use crate::{
     engine::Result,
     node::{rpc::Node, tracker::ChainBlock},
@@ -36,7 +36,9 @@ impl Activation {
     }
 }
 
+#[derive(Clone)]
 pub struct ArenaWatch {
+    network: String,
     blocks: Vec<ChainBlock>,
     head: Hash,
     daa: u64,
@@ -45,20 +47,45 @@ pub struct ArenaWatch {
 impl ArenaWatch {
     /// Follow newly accepted transactions while a separate worker fills the older window.
     pub async fn follow_tip(node: &Node) -> Result<Self> {
-        if node.network.to_string() != NETWORK {
-            return Err("public offers are available only on Testnet-10".into());
-        }
         let head = node.accepted_cursor().await?;
         let daa = node.block_daa(head).await?;
-        Ok(Self { blocks: vec![], head, daa })
+        // The bootstrap cursor has no replayed transactions, but a shallow
+        // reorg can still return to it as the common block.
+        Ok(Self { network: node.network.to_string(), blocks: vec![ChainBlock { hash: head, daa, transactions: vec![] }], head, daa })
     }
 
     pub async fn open(node: &Node) -> Result<Self> {
-        if node.network.to_string() != NETWORK {
-            return Err("public offers are available only on Testnet-10".into());
+        Self::open_with_recent(node, |_| {}).await
+    }
+
+    /// Publish the newest offers before fetching accepted transactions for
+    /// the older part of the window.
+    pub async fn open_with_recent(node: &Node, mut publish: impl FnMut(&Self)) -> Result<Self> {
+        let daa = node.info().await?.virtual_daa_score;
+        let first_daa = daa.saturating_sub(MAX_OFFER_LIFETIME_DAA + 16);
+        let mut anchor = node.matchmaking_recent_cursor(daa.saturating_sub(180)).await?;
+        let mut recent = Self::read_recent(node, anchor, first_daa).await?;
+        publish(&recent);
+        // Surface the default one-minute invitations before the long tail.
+        for from in [daa.saturating_sub(616), first_daa] {
+            if node.block_daa(anchor).await? < from {
+                continue;
+            }
+            let start = node.matchmaking_recent_cursor(from).await?;
+            let older = node.delta_until(start, anchor).await?;
+            if !older.removed.is_empty() {
+                return Err("accepted chain reorganized across the offer window; retry the scan".into());
+            }
+            recent.prepend(older.added);
+            anchor = start;
+            if from > first_daa {
+                publish(&recent);
+            }
         }
-        let first_daa = node.info().await?.virtual_daa_score.saturating_sub(MAX_OFFER_LIFETIME_DAA + 16);
-        let start = node.matchmaking_cursor(first_daa).await?;
+        Ok(recent)
+    }
+
+    async fn read_recent(node: &Node, start: Hash, first_daa: u64) -> Result<Self> {
         let mut last_error = None;
         for _ in 0..3 {
             let head = node.recovery_head().await?;
@@ -67,18 +94,28 @@ impl ArenaWatch {
                 return Err("chain rolled back beyond the scanned offer window".into());
             }
             if start == head {
-                return Ok(Self { blocks: vec![], head, daa });
+                return Ok(Self { network: node.network.to_string(), blocks: vec![], head, daa });
             }
             match node.delta_until(start, head).await {
-                Ok(delta) if delta.removed.is_empty() => return Ok(Self { blocks: delta.added, head, daa }),
-                Ok(_) => return Err("accepted chain reorganized across the offer window; retry the scan".into()),
+                Ok(delta) if delta.removed.is_empty() => {
+                    return Ok(Self { network: node.network.to_string(), blocks: delta.added, head, daa });
+                }
+                Ok(_) => return Err("accepted chain reorganized across the recent offer window; retry the scan".into()),
                 Err(error) => last_error = Some(error.to_string()),
             }
         }
         Err(last_error.expect("three attempted reads").into())
     }
 
+    fn prepend(&mut self, mut older: Vec<ChainBlock>) {
+        older.append(&mut self.blocks);
+        self.blocks = older;
+    }
+
     pub async fn update(&mut self, node: &Node) -> Result<()> {
+        if node.network.to_string() != self.network {
+            return Err("arena cursor belongs to another network".into());
+        }
         // The delta supplies both the removals and the replacement blocks
         // from one node snapshot. A separately sampled tip may be gone by now.
         let delta = node.delta(self.head).await?;
@@ -102,7 +139,7 @@ impl ArenaWatch {
     }
 
     pub fn view(&self) -> (Arena, u64) {
-        (Arena::from_accepted_chain(&self.blocks), self.daa)
+        (Arena::from_accepted_chain(&self.network, &self.blocks), self.daa)
     }
 }
 
@@ -111,7 +148,7 @@ impl Arena {
         Ok(ArenaWatch::open(node).await?.view())
     }
 
-    pub fn from_accepted_chain(blocks: &[ChainBlock]) -> Self {
+    pub fn from_accepted_chain(network: &str, blocks: &[ChainBlock]) -> Self {
         let mut arena = Self::default();
         for block in blocks {
             for record in &block.transactions {
@@ -135,7 +172,7 @@ impl Arena {
                     }
                 }
                 if record.tx.payload.starts_with(READY_PREFIX)
-                    && let Ok(ready) = Ready::from_payload(&record.tx.payload)
+                    && let Ok(ready) = Ready::from_payload(network, &record.tx.payload)
                     && let Some(claim) = arena.claims.get(&ready.claim_outpoint())
                     && ready.active(claim, claim.readiness_round(), block.daa)
                 {
@@ -145,7 +182,7 @@ impl Arena {
                     }
                 }
                 if record.tx.payload.starts_with(HEADER)
-                    && let Ok(offer) = LiveOffer::from_accepted(record, block.daa)
+                    && let Ok(offer) = LiveOffer::from_accepted(network, record, block.daa)
                 {
                     arena.offers.insert(offer.cell().outpoint, offer);
                 }
@@ -189,5 +226,25 @@ impl Arena {
 
     pub fn claims(&self) -> impl Iterator<Item = &AcceptedClaim> {
         self.claims.values()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adding_older_blocks_keeps_the_recent_head_and_replays_in_order() {
+        let block = |daa: u8| ChainBlock { hash: Hash::from_bytes([daa; 32]), daa: u64::from(daa), transactions: vec![] };
+        let mut recent = ArenaWatch {
+            network: super::super::LEGACY_OFFER_NETWORK.into(),
+            blocks: vec![block(3), block(4)],
+            head: block(4).hash,
+            daa: 4,
+        };
+        recent.prepend(vec![block(1), block(2)]);
+        assert_eq!(recent.blocks.iter().map(|block| block.daa).collect::<Vec<_>>(), [1, 2, 3, 4]);
+        assert_eq!(recent.head, block(4).hash);
+        assert_eq!(recent.daa, 4);
     }
 }

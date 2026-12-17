@@ -404,6 +404,7 @@ async fn matches(
                     goal_limit: expected.terms.win_score,
                     stake_kas: expected.terms.stake_kas,
                     big_scores: *big_scores,
+                    invitation_seconds: menu::GameSettings::default().invitation_seconds,
                 },
                 offer: new_offer,
                 expected: Some(expected),
@@ -530,15 +531,17 @@ async fn prepare_join(
     if ui.finish() {
         return Ok(None);
     }
-    let body = format!(
-        "{}\n\nWager: {} KAS\nQueue top-up: {} KAS\nYour queues can cover move, contact and cancellation fees. Unspent funds stay in your queues.\n{}",
-        host.terms()?.summary(),
-        menu::format_kas(wager),
-        menu::format_kas(capital - set.balance()),
-        fee_details(service, &quote)?
-    );
-    if (review_terms || public.is_some()) && !review("Join game · You play LEFT", body, public.is_none()).await? {
-        return Ok(None);
+    if review_terms && public.is_none() {
+        let body = format!(
+            "{}\n\nWager: {} KAS\nQueue top-up: {} KAS\nYour queues can cover move, contact and cancellation fees. Unspent funds stay in your queues.\n{}",
+            host.terms()?.summary(),
+            menu::format_kas(wager),
+            menu::format_kas(capital - set.balance()),
+            fee_details(service, &quote)?
+        );
+        if !review("Join game · You play LEFT", body, true).await? {
+            return Ok(None);
+        }
     }
     if let Some(start) = public
         && !start.active(service.node().await?.info().await?.virtual_daa_score)

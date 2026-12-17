@@ -172,6 +172,21 @@ async fn request<T>(future: impl std::future::Future<Output = kaspa_rpc_core::Rp
     Ok(tokio::time::timeout(Duration::from_secs(5), future).await.map_err(|_| "node RPC request timed out")??)
 }
 
+// A recent parent can appear at many levels. Limit distinct hashes
+// so duplicate levels cannot hide older candidates.
+fn history_parents(levels: &[Vec<Hash>]) -> Vec<Hash> {
+    let mut unique = std::collections::HashSet::new();
+    levels.iter().filter_map(|level| level.first().copied()).filter(|hash| unique.insert(*hash)).take(16).collect()
+}
+#[test]
+fn history_looks_past_duplicate_low_level_parents() {
+    let tip = Hash::from_bytes([1; 32]);
+    let older = Hash::from_bytes([2; 32]);
+    let mut levels = vec![vec![tip]; 23];
+    levels.extend([vec![], vec![older]]);
+    assert_eq!(history_parents(&levels), [tip, older]);
+}
+
 pub enum RpcTransport {
     Grpc(GrpcClient),
     Wrpc(KaspaRpcClient),
@@ -554,13 +569,63 @@ impl Node {
             block.verbose_data.ok_or("sink lacks selected parent")?.selected_parent_hash
         })
     }
+    pub(super) async fn matchmaking_recent_cursor(&self, target_daa: u64) -> Result<Hash> {
+        // A higher-level parent may be on a side chain. Find a candidate
+        // strictly before the window and walk back to its selected-chain fork.
+        let find = async {
+            let mut cursor = self.info().await?.sink;
+            for _ in 0..6 {
+                let block = request(self.rpc.get_block(cursor, false)).await?;
+                let candidates = history_parents(&block.header.parents_by_level);
+                let measured = futures::future::join_all(
+                    candidates.into_iter().map(|hash| async move { self.block_daa(hash).await.ok().map(|daa| (hash, daa)) }),
+                )
+                .await;
+                let (candidate, daa) = measured
+                    .into_iter()
+                    .flatten()
+                    .filter(|&(_, daa)| daa < block.header.daa_score && daa >= target_daa.saturating_sub(10000))
+                    .min_by_key(|&(_, daa)| (daa >= target_daa, daa.abs_diff(target_daa)))
+                    .ok_or("no reachable history parent")?;
+                cursor = candidate;
+                if daa >= target_daa {
+                    continue;
+                }
+                let path = request(self.rpc.get_virtual_chain_from_block(cursor, false, None)).await?;
+                if let Some(removed) = path.removed_chain_block_hashes.last() {
+                    cursor = request(self.rpc.get_block(*removed, false))
+                        .await?
+                        .verbose_data
+                        .ok_or("removed block lacks selected parent")?
+                        .selected_parent_hash;
+                }
+                let anchor = self.block_daa(cursor).await?;
+                if anchor >= target_daa {
+                    continue;
+                }
+                let added = &path.added_chain_block_hashes;
+                if target_daa - anchor > 300
+                    && let Some(last) = added.last()
+                    && self.block_daa(*last).await? >= target_daa
+                {
+                    return self.cursor_before_daa(cursor, added, target_daa).await;
+                }
+                return Ok(cursor);
+            }
+            Err("history parents did not reach the requested window".into())
+        };
+        if let Ok(Ok(cursor)) = tokio::time::timeout(Duration::from_secs(8), find).await {
+            return Ok(cursor);
+        }
+        self.matchmaking_cursor(target_daa).await
+    }
+
     pub(super) async fn matchmaking_cursor(&self, first_daa: u64) -> Result<Hash> {
         let mut cursor = self.info().await?.pruning_point_hash;
         if self.block_daa(cursor).await? >= first_daa {
             return Err("the node does not retain the complete offer window".into());
         }
-        // Walk the selected-chain hashes without loading old acceptance
-        // data. Only read individual headers to locate the window boundary.
+        // Locate the old window without downloading unrelated accepted transactions.
         loop {
             let page = request(self.rpc.get_virtual_chain_from_block(cursor, false, None)).await?;
             if !page.removed_chain_block_hashes.is_empty() {
@@ -568,23 +633,25 @@ impl Node {
             }
             let hashes = &page.added_chain_block_hashes;
             let last = *hashes.last().ok_or("node has no accepted blocks for the offer window")?;
-            if self.block_daa(last).await? < first_daa {
-                cursor = last;
-                continue;
+            if self.block_daa(last).await? >= first_daa {
+                return self.cursor_before_daa(cursor, hashes, first_daa).await;
             }
-
-            let mut low = 0;
-            let mut high = hashes.len() - 1;
-            while low < high {
-                let mid = low + (high - low) / 2;
-                if self.block_daa(hashes[mid]).await? < first_daa {
-                    low = mid + 1;
-                } else {
-                    high = mid;
-                }
-            }
-            return Ok(low.checked_sub(1).map_or(cursor, |index| hashes[index]));
+            cursor = last;
         }
+    }
+
+    async fn cursor_before_daa(&self, cursor: Hash, hashes: &[Hash], daa: u64) -> Result<Hash> {
+        let mut low = 0;
+        let mut high = hashes.len() - 1;
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if self.block_daa(hashes[mid]).await? < daa {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        Ok(low.checked_sub(1).map_or(cursor, |index| hashes[index]))
     }
 
     pub async fn delta(&self, cursor: Hash) -> Result<Delta> {

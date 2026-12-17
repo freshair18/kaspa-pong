@@ -243,6 +243,7 @@ pub enum RowStyle {
     PublicKey,
     Warning,
     HintHeader,
+    Ready,
     Tip,
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -254,6 +255,57 @@ pub struct ScreenFrame {
     size: (u16, u16),
     pub rows: Vec<ScreenRow>,
 }
+// Keep invitation accents out of the court, wallet and transaction review screens.
+fn invitation_style(text: &str) -> Option<RowStyle> {
+    let starts = |prefixes: &[&str]| prefixes.iter().any(|prefix| text.starts_with(prefix));
+    if matches!(text, "PUBLIC MATCH" | "MY MATCHES" | "PONG" | "PONG - JOIN GAME") {
+        Some(RowStyle::HintHeader)
+    } else if matches!(text, "Host" | "Guest" | "Transaction")
+        || starts(&["HOST ·", "PUBLIC MATCH ·", "Share this complete game code", "Your wager is reserved"])
+        || text.ends_with(" · Host")
+        || text.ends_with(" · Guest")
+    {
+        Some(RowStyle::Heading)
+    } else if starts(&["Expired", "Ready expired", "Ready failed", "Launch window closed", "Lobby cancelled", "This offer was taken"])
+    {
+        Some(RowStyle::Alert)
+    } else if starts(&[
+        "Both ready",
+        "Both players ready",
+        "Ready sent",
+        "GUEST JOINED",
+        "Guest reservation accepted",
+        "Recovery confirmed",
+        "Refund available",
+        "Start accepted",
+        "Starting game",
+        "JOIN CONFIRMED",
+    ]) {
+        Some(RowStyle::Ready)
+    } else if text.contains(" remaining · ")
+        || starts(&[
+            "Waiting for",
+            "Preparing ",
+            "Getting ready",
+            "Checking ",
+            "Offer submitted",
+            "Your queues are ready",
+            "Reservation submitted",
+            "Claimed ·",
+            "Accepted ·",
+            "Auto-accept ",
+            "Auto-accepting",
+            "Connecting and synchronizing",
+        ])
+    {
+        Some(RowStyle::Tip)
+    } else if starts(&["Esc:", "Esc/q:", "↑/↓:", "Enter:", "Stay on this screen"]) {
+        Some(RowStyle::Activity)
+    } else {
+        None
+    }
+}
+
 impl ScreenFrame {
     pub fn compose(frame: &str, activity: Option<&str>, notice: Option<&str>, size: (u16, u16)) -> Self {
         let height = size.1 as usize;
@@ -270,6 +322,12 @@ impl ScreenFrame {
             text.extend(std::iter::repeat_n(' ', width.saturating_sub(text.chars().count())));
             ScreenRow { text, style }
         };
+        let title = body.first().copied().unwrap_or("");
+        let lobby = body.get(1) == Some(&"")
+            && ["PONG | KASPA ", "Total fees paid:", "Known fees paid:", "Game fees:"].iter().any(|prefix| title.starts_with(prefix));
+        let invitation = lobby
+            || matches!(title, "PUBLIC MATCH" | "MY MATCHES" | "PONG" | "PONG - JOIN GAME")
+            || title.starts_with("REMATCH SELECTED");
         let mut code_block = false;
         let mut identifier = None;
         for i in 0..body_height {
@@ -295,6 +353,17 @@ impl ScreenFrame {
                 style
             } else if code_block {
                 RowStyle::GameCode
+            } else if let Some(style) = invitation.then(|| invitation_style(text)).flatten() {
+                style
+            } else if title.starts_with("PONG ARENA") && i == 0 {
+                RowStyle::HintHeader
+            } else if title.starts_with("PONG ARENA")
+                && (text.starts_with("  1  Create ")
+                    || text.starts_with("  2  Create ")
+                    || text.starts_with("  3  Join ")
+                    || text.starts_with("PUBLIC INVITATIONS"))
+            {
+                RowStyle::Heading
             } else if text.starts_with("HINTS · ") {
                 RowStyle::HintHeader
             } else if text.starts_with("BATCH OFF") || text.starts_with("BATCH ON · ") {
@@ -637,6 +706,9 @@ impl Terminal {
                 queue!(output, MoveTo(0, i as u16), ResetColor, SetAttribute(Attribute::Reset))?;
                 match row.style {
                     RowStyle::Plain => {}
+                    RowStyle::Ready => {
+                        queue!(output, SetForegroundColor(Color::Green), SetAttribute(Attribute::Bold))?;
+                    }
                     RowStyle::Activity => {
                         queue!(output, SetForegroundColor(Color::Cyan))?;
                     }

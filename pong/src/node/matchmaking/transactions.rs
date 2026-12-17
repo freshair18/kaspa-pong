@@ -1,4 +1,4 @@
-use super::{NETWORK, PublicOffer};
+use super::PublicOffer;
 use crate::node::tracker::AcceptedTx;
 use crate::{
     engine::{Cell, Funding, Result, State, accepted_cell, build, p2pk, pubkey, sign, transaction_mass},
@@ -58,9 +58,9 @@ pub struct LiveOffer(pub(super) Cell<PublicOffer>);
 impl LiveOffer {
     /// Verify that the transaction actually committed to the signed terms.
     /// The caller must check that the returned outpoint remains unspent.
-    pub fn from_accepted(record: &AcceptedTx, daa: u64) -> Result<Self> {
+    pub fn from_accepted(network: &str, record: &AcceptedTx, daa: u64) -> Result<Self> {
         let tx = &record.tx;
-        let offer = PublicOffer::from_payload(NETWORK, &tx.payload, daa)?;
+        let offer = PublicOffer::from_payload(network, &tx.payload, daa)?;
         if record
             .inputs
             .first()
@@ -142,6 +142,7 @@ impl LiveOffer {
             return Err("claim output does not commit to this guest and offer".into());
         }
         Ok(AcceptedClaim {
+            network: offer.state.network.clone(),
             cell,
             offer: offer.outpoint,
             host: offer.state.host(),
@@ -154,6 +155,7 @@ impl LiveOffer {
 
 #[derive(Clone)]
 pub struct AcceptedClaim {
+    pub(super) network: String,
     pub(super) offer: TransactionOutpoint,
     pub(super) cell: Cell<State>,
     pub(super) host: XOnlyPublicKey,

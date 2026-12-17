@@ -27,6 +27,15 @@ use std::{
     sync::Arc,
 };
 use unicode_normalization::UnicodeNormalization;
+
+/// Launchers run in the game directory. Also support invoking a binary from the workspace root.
+pub fn shared_dir(game: &Path) -> std::path::PathBuf {
+    if game.join("pong/Cargo.toml").is_file() || game.join("brick-race/Cargo.toml").is_file() {
+        game.join("wallets")
+    } else {
+        game.join("../wallets")
+    }
+}
 use zeroize::Zeroizing;
 
 /// A standard P2PK input executes one Schnorr signature (100,000 script units).

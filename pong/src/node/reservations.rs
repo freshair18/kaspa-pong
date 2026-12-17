@@ -80,11 +80,15 @@ pub fn signer_locks(network: &str, player: &Keypair, payer: &Keypair) -> Result<
     let mut keys = vec![pubkey(player), pubkey(payer)];
     keys.sort();
     keys.dedup();
-    keys.iter()
-        .map(|key| {
-            super::lock(&PathBuf::from("games").join(format!("signer-{network}-{}.json", secp256k1::XOnlyPublicKey::from_slice(key)?)))
-        })
-        .collect()
+    let mut locks = Vec::new();
+    let shared = super::wallet::shared_dir(Path::new(".")).join(".locks");
+    for key in keys {
+        let name = format!("signer-{network}-{}.json", secp256k1::XOnlyPublicKey::from_slice(&key)?);
+        // Keep the local lock for old clients, and coordinate signing across games.
+        locks.push(super::lock(&PathBuf::from("games").join(&name))?);
+        locks.push(super::lock(&shared.join(&name))?);
+    }
+    Ok(locks)
 }
 
 #[cfg(test)]

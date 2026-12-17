@@ -10,7 +10,7 @@ use kaspa_consensus_core::{
 };
 use secp256k1::{Keypair, Message, SECP256K1, XOnlyPublicKey, schnorr::Signature};
 
-/// At Testnet-10's target rate this is about thirty seconds.
+/// At ten DAA per second this is about thirty seconds.
 pub const READY_WINDOW_DAA: u64 = 300;
 pub(super) const READY_PREFIX: &[u8] = b"KASLREADY\x02";
 const BODY_LEN: usize = 32 + 4 + 32 + 32 + 8;
@@ -35,7 +35,7 @@ impl Ready {
         }
         let outpoint = claim.outpoint();
         let release_signature = claim.release_signature(player);
-        let signature = player.sign_schnorr(Self::message(outpoint, proposal, public, daa, &release_signature));
+        let signature = player.sign_schnorr(Self::message(&claim.network, outpoint, proposal, public, daa, &release_signature));
         Ok(Self { claim: outpoint, proposal, player: public, issued: daa, signature, release_signature })
     }
 
@@ -63,7 +63,7 @@ impl Ready {
         bytes
     }
 
-    pub fn from_payload(payload: &[u8]) -> Result<Self> {
+    pub fn from_payload(network: &str, payload: &[u8]) -> Result<Self> {
         let data = payload.strip_prefix(READY_PREFIX).ok_or("missing readiness data")?;
         if data.len() != BODY_LEN + 128 {
             return Err("invalid readiness payload length".into());
@@ -74,7 +74,7 @@ impl Ready {
         let issued = u64::from_le_bytes(data[100..BODY_LEN].try_into()?);
         let release_signature = data[BODY_LEN..BODY_LEN + 64].try_into()?;
         let signature = Signature::from_slice(&data[BODY_LEN + 64..])?;
-        SECP256K1.verify_schnorr(&signature, &Self::message(claim, proposal, player, issued, &release_signature), &player)?;
+        SECP256K1.verify_schnorr(&signature, &Self::message(network, claim, proposal, player, issued, &release_signature), &player)?;
         Ok(Self { claim, proposal, player, issued, signature, release_signature })
     }
 
@@ -94,7 +94,7 @@ impl Ready {
     pub fn active(&self, claim: &AcceptedClaim, proposal: Hash, daa: u64) -> bool {
         daa < claim.expiry
             && (self.player == claim.host || self.player == claim.guest)
-            && self.matches(claim.outpoint(), proposal, daa)
+            && self.matches(&claim.network, claim.outpoint(), proposal, daa)
     }
 
     /// Require both keys to be ready for the same reservation and exact start.
@@ -102,28 +102,37 @@ impl Ready {
         daa < claim.expiry
             && ((first.player == claim.host && second.player == claim.guest)
                 || (first.player == claim.guest && second.player == claim.host))
-            && first.matches(claim.outpoint(), proposal, daa)
-            && second.matches(claim.outpoint(), proposal, daa)
+            && first.matches(&claim.network, claim.outpoint(), proposal, daa)
+            && second.matches(&claim.network, claim.outpoint(), proposal, daa)
     }
 
-    fn matches(&self, claim: TransactionOutpoint, proposal: Hash, daa: u64) -> bool {
+    fn matches(&self, network: &str, claim: TransactionOutpoint, proposal: Hash, daa: u64) -> bool {
         self.claim == claim
             && self.proposal == proposal
             && daa.checked_sub(self.issued).is_some_and(|age| age < READY_WINDOW_DAA)
             && SECP256K1
                 .verify_schnorr(
                     &self.signature,
-                    &Self::message(claim, proposal, self.player, self.issued, &self.release_signature),
+                    &Self::message(network, claim, proposal, self.player, self.issued, &self.release_signature),
                     &self.player,
                 )
                 .is_ok()
     }
 
-    fn message(claim: TransactionOutpoint, proposal: Hash, player: XOnlyPublicKey, daa: u64, release_signature: &[u8; 64]) -> Message {
+    fn message(
+        network: &str,
+        claim: TransactionOutpoint,
+        proposal: Hash,
+        player: XOnlyPublicKey,
+        daa: u64,
+        release_signature: &[u8; 64],
+    ) -> Message {
         let digest = blake2b_simd::Params::new()
             .hash_length(32)
             .to_state()
-            .update(b"KaspaPong/testnet-10/ready/v2\0")
+            .update(b"KaspaPong/")
+            .update(network.as_bytes())
+            .update(b"/ready/v2\0")
             .update(claim.transaction_id.as_bytes().as_ref())
             .update(&claim.index.to_le_bytes())
             .update(proposal.as_bytes().as_ref())

@@ -1,4 +1,4 @@
-use super::{AcceptedClaim, LiveOffer, NETWORK, PublicOffer, runtime};
+use super::{AcceptedClaim, LEGACY_OFFER_NETWORK, LiveOffer, PublicOffer, canonical_network, runtime};
 use crate::{
     engine::{Cell, Result},
     node::rpc::Node,
@@ -12,29 +12,36 @@ use std::{
 };
 
 /// Persist signed public terms and the output descriptor before submission.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Receipt {
+    #[serde(default = "legacy_network")]
+    network: String,
     transaction: Transaction,
     offer: Vec<u8>,
     guest: Option<[u8; 32]>,
 }
 
+#[derive(Clone)]
 pub enum Refundable {
     Host(LiveOffer),
     Guest(AcceptedClaim),
 }
 
-fn directory(root: &Path, owner: XOnlyPublicKey) -> PathBuf {
-    root.join("games").join(format!("arena-{NETWORK}-{owner}"))
+fn legacy_network() -> String {
+    LEGACY_OFFER_NETWORK.to_owned()
+}
+
+fn directory(network: &str, root: &Path, owner: XOnlyPublicKey) -> PathBuf {
+    root.join("games").join(format!("arena-{network}-{owner}"))
 }
 
 impl Receipt {
     pub fn publication(transaction: Transaction, offer: &PublicOffer) -> Self {
-        Self { transaction, offer: offer.payload(), guest: None }
+        Self { network: offer.network.clone(), transaction, offer: offer.payload(), guest: None }
     }
 
     pub fn claim(transaction: Transaction, offer: &PublicOffer, guest: XOnlyPublicKey) -> Self {
-        Self { transaction, offer: offer.payload(), guest: Some(guest.serialize()) }
+        Self { network: offer.network.clone(), transaction, offer: offer.payload(), guest: Some(guest.serialize()) }
     }
 
     pub fn outpoint(&self) -> TransactionOutpoint {
@@ -46,7 +53,7 @@ impl Receipt {
     }
 
     pub fn offer(&self) -> Result<PublicOffer> {
-        PublicOffer::decode(&self.offer)
+        PublicOffer::decode(&self.network, &self.offer)
     }
 
     pub fn transaction(&self) -> &Transaction {
@@ -54,7 +61,8 @@ impl Receipt {
     }
 
     pub fn save(&self, root: &Path, key: &Keypair) -> Result<()> {
-        let folder = directory(root, key.x_only_public_key().0);
+        self.offer()?;
+        let folder = directory(&self.network, root, key.x_only_public_key().0);
         std::fs::create_dir_all(&folder)?;
         let path = folder.join(format!("{}.json", self.transaction.id()));
         let mut temp = tempfile::NamedTempFile::new_in(&folder)?;
@@ -64,7 +72,11 @@ impl Receipt {
             Ok(_) => Ok(()),
             Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
                 let existing: Self = serde_json::from_slice(&std::fs::read(path)?)?;
-                if existing.transaction == self.transaction && existing.offer == self.offer && existing.guest == self.guest {
+                if existing.network == self.network
+                    && existing.transaction == self.transaction
+                    && existing.offer == self.offer
+                    && existing.guest == self.guest
+                {
                     Ok(())
                 } else {
                     Err("another matchmaking receipt already uses this transaction ID".into())
@@ -74,8 +86,9 @@ impl Receipt {
         }
     }
 
-    pub fn load(root: &Path, key: &Keypair) -> Result<Vec<Self>> {
-        let files = match std::fs::read_dir(directory(root, key.x_only_public_key().0)) {
+    pub fn load(network: &str, root: &Path, key: &Keypair) -> Result<Vec<Self>> {
+        let network = canonical_network(network)?;
+        let files = match std::fs::read_dir(directory(&network, root, key.x_only_public_key().0)) {
             Ok(files) => files,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
             Err(error) => return Err(error.into()),
@@ -85,14 +98,18 @@ impl Receipt {
             let file = entry?;
             let path = file.path();
             if path.extension().is_some_and(|ext| ext == "json") && path.file_stem().is_some_and(|stem| stem.len() == 64) {
-                receipts.push(serde_json::from_slice(&std::fs::read(path)?)?);
+                let receipt: Self = serde_json::from_slice(&std::fs::read(path)?)?;
+                if receipt.network != network {
+                    return Err("matchmaking receipt belongs to another network".into());
+                }
+                receipts.push(receipt);
             }
         }
         Ok(receipts)
     }
 
     fn recovery_path(&self, root: &Path, key: &Keypair) -> PathBuf {
-        directory(root, key.x_only_public_key().0).join(format!("{}.refund.json", self.transaction.id()))
+        directory(&self.network, root, key.x_only_public_key().0).join(format!("{}.refund.json", self.transaction.id()))
     }
 
     /// Keep the proposed recovery transaction across a lost submission response.
@@ -118,8 +135,8 @@ impl Receipt {
     }
 
     pub async fn recover(&self, node: &Node, key: &Keypair) -> Result<Option<Refundable>> {
-        if node.network.to_string() != NETWORK {
-            return Err("matchmaking recovery is available only on Testnet-10".into());
+        if node.network.to_string() != self.network {
+            return Err("matchmaking receipt belongs to another network".into());
         }
         let offer = self.offer()?;
         let guest = self.guest.as_ref().map(|bytes| XOnlyPublicKey::from_slice(bytes)).transpose()?;
@@ -162,6 +179,7 @@ impl Receipt {
         let expiry = offer.expiry_daa();
         Ok(Some(match guest {
             Some(guest) => Refundable::Guest(AcceptedClaim {
+                network: offer.network.clone(),
                 offer: self.transaction.inputs.first().ok_or("claim receipt has no offer input")?.previous_outpoint,
                 cell: Cell { outpoint, utxo: coin.utxo, state },
                 host: offer.host(),
